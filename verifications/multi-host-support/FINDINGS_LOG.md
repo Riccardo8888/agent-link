@@ -83,3 +83,45 @@ Tally by component per round, not just totals.
 
 - r2-omp-extension-lifecycle: in flight
 - r2-fixes-verify (all 9 confirmed findings closed?): in flight
+
+## Round 2 — narrowed briefs (GLM-5.2)
+
+**r2-omp-extension-lifecycle: NO-GO → fixed**
+- [HIGH] timer storm: a failed spawn emits BOTH error and close; per-handler
+  scheduling overwrote wakeTimer without clearing, doubling live timers every
+  backoff round (reproduced: 6→14→30→126; ~1M by 10 min). FIXED 67e593c
+  (one clear-before-set scheduler + re-entrancy guard).
+- [MEDIUM] hook child was the only one without -X utf8, and -I makes the
+  PYTHONUTF8 env fallback inert (Windows locales could mangle the notice).
+  FIXED 67e593c (flag on the command line; vestigial env entries removed).
+- [LOW] exit-0 tight loop bounded at ~4 wake + ~4 hook spawns/s while a
+  pathological daemon persists; stopWake stray-timer benign. Accepted.
+
+**r2-fixes-verify: GO — 9/9 closed**, every item re-probed with negative
+controls (the planted-shadow package runs without -I; plain print raises on
+the surrogate; the pre-fix backup clobber reproduces).
+
+**r1 concern 4 (test honesty): GO** — 9/9 claims pinned, 6/6 verifier
+mutations red. Its MEDIUM (wire op unpinned) and a payload-level neighbour
+gap closed in b68e00d.
+
+## Round 3 — delta (GLM-5.2)
+
+**r3-timer-delta: GO** — the storm is closed against a byte-identical
+extraction of the fixed wake loop, with a pre-fix control proving the
+instrument still catches the bug.
+
+## Final state
+
+Full suite: **543 passed, 22 skipped, 3 subtests, 5:19** (baseline 487 + 56
+new). All independent concerns GO. Residual caveats, accepted and documented:
+- OMP platform limits: session_stop continuations are capped (8) and
+  discarded on abort/generation-change/subagents; async sendMessage failures
+  are reported by OMP itself, never to the model. Recovery in every case:
+  `agent-link history`.
+- Daemon protocol (upstream, posted to issue #1): read-marking is not
+  transactional with reply delivery; a crafted lone-surrogate record can
+  kill a daemon reply (stock clients cannot send one). The hook side
+  signals both on stderr.
+- U+2028/U+2029 in Antigravity's stdout parser assumed JSON-safe (empirical
+  AG probes with real payloads passed; the parser itself is a black box).
