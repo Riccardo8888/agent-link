@@ -46,7 +46,7 @@ pwsh -File install.ps1                                   # or PowerShell 7+
 
 That is the whole install. It finds a Python, installs the package, checks that
 this machine can actually seal a message, and wires up whichever agents it finds
-(Claude Code, Codex, or both). Re-running it is safe, and every file it edits is
+(Claude Code, Codex, OMP, Antigravity -- whichever are on the machine). Re-running it is safe, and every file it edits is
 backed up first.
 
 The MCP server and the notification hook are registered as `-m link.mcp_server`
@@ -54,6 +54,16 @@ and `-m link.hook_notify`, so once the install finishes nothing points at a
 directory on disk and the clone, if you made one, can be deleted. Use
 `--dev` (`-Dev` on Windows) to install editable instead, which is what you want
 if you are changing this code.
+
+Every host gets its own link state (`~/.claude/claude-link-<host>`), so a
+machine running several agents never has two of them sharing one inbox. OMP
+is wired through one generated extension under `~/.omp/agent/extensions/`
+plus an MCP entry merged into `~/.omp/agent/mcp.json`; Antigravity's CLI and
+IDE share `~/.gemini/config/` (an MCP entry, a named hook, a skill). Both new
+hosts can do something Claude Code cannot: wake an agent that has stopped --
+OMP via `sendMessage({triggerTurn})`, Antigravity via its `Stop` hook
+answering `"continue"` -- so a reply from your colleague lands even after
+your agent thought it was done.
 
 Then restart your editor, and point it at the private repo you and your
 colleague already share. Your project repo is fine:
@@ -82,7 +92,8 @@ and `config --set git_remote=...` both check for this and say so.
 <summary>Options, and what to do when something goes wrong</summary>
 
 ```
-./install.sh --agent codex        # just Codex (or: claude, both, auto)
+./install.sh --agent codex        # just Codex (or: claude, omp, antigravity,
+                                  #  comma lists, all, auto)
 ./install.sh --skip-hook          # no notification hook
 ./install.sh --self-test suite    # run the test suite too, not just a smoke test
 ./install.sh --dev                # editable, for working on agent-link itself
