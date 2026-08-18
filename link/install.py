@@ -242,16 +242,27 @@ def backup_once(path: str, out: Out) -> str | None:
     target = path + BACKUP_SUFFIX
     if os.path.exists(target):
         return target
-    shutil.copyfile(path, target)
-    # `~/.claude.json` holds an oauth account, project history, and whatever
-    # keys somebody put in an mcpServers env block. `copyfile` does not carry
-    # permissions, so the copy landed at 0644 while `write_text` was tightening
-    # the original to 0600: the installer was loosening a full copy of the file
-    # it was busy protecting.
+    # O_EXCL, not exists-then-copy: two installer runs overlapping (a
+    # terminal and an agent both mid-install) could pass the exists-check
+    # together, and whichever copied last would back up the config the other
+    # had just written -- the pristine baseline would be gone from the only
+    # place it was kept. With an exclusive create, one run makes the file
+    # while the source is still pristine and the other sees it exist.
+    #
+    # Opened 0600 from the start: `~/.claude.json` holds an oauth account,
+    # project history, and whatever keys somebody put in an mcpServers env
+    # block, and the copy must not be looser than the original.
     try:
-        os.chmod(target, 0o600)
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return target
     except OSError:
-        pass
+        return None
+    try:
+        with open(path, "rb") as src, os.fdopen(fd, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+    except OSError:
+        return None
     return target
 
 
@@ -268,6 +279,30 @@ def write_text(path: str, text: str) -> None:
     atomic_write_text(path, text)
 
 
+def read_json_object(path: str) -> dict | None:
+    """A JSON object read from disk, or None for anything else.
+
+    For the diagnostic side (doctor, the preflight checks): these files
+    belong to the user and may be missing, unreadable, not UTF-8, not JSON,
+    not an object, or nested past the parser's depth, and the tool whose job
+    is to explain a broken configuration cannot itself be the thing that
+    breaks on one. An empty file reads as {} -- the same "created, never
+    written" reading the installer gives Antigravity's zero-byte config --
+    and everything unreadable reads as None.
+    """
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = fh.read()
+        if not raw.strip():
+            return {}
+        loaded = json.loads(raw)
+    except (OSError, ValueError, RecursionError):
+        # UnicodeDecodeError is a ValueError; the parser's depth limit
+        # raises RecursionError, which is neither.
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
 def edit_json(path: str, mutate: Callable[[dict], None], out: Out,
               empty_is_object: bool = False) -> bool:
     """Read a JSON config, apply `mutate`, write it back atomically.
@@ -278,19 +313,29 @@ def edit_json(path: str, mutate: Callable[[dict], None], out: Out,
     only mean "created, never written" -- Antigravity ships a zero-byte
     mcp_config.json on first run -- and carries nothing to preserve or to
     misunderstand.
+
+    A `mutate` that raises ValueError is the caller saying "this file's shape
+    is one I must not touch" (mcpServers as a list, hooks as a string), which
+    is the same refusal with a different reason -- so it is reported and
+    returned, never propagated: an installer that dies mid-run leaves the
+    hosts after the failing one uninstalled and says nothing.
     """
+    # Through a symlink, not over it: an atomic replace would swap the link
+    # out for a regular file, silently detaching a dotfiles-managed config
+    # from the file it points at while the two quietly diverge.
+    path = os.path.realpath(path)
     data: dict[str, Any] = {}
     if os.path.exists(path):
         try:
             with open(path, encoding="utf-8") as fh:
                 raw = fh.read()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             out.fail(f"{path} cannot be read; leaving it alone. ({exc})")
             return False
         if raw.strip():
             try:
                 loaded = json.loads(raw)
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:
                 out.fail(f"{path} is not valid JSON; leaving it alone. ({exc})")
                 return False
             if not isinstance(loaded, dict):
@@ -302,7 +347,11 @@ def edit_json(path: str, mutate: Callable[[dict], None], out: Out,
             return False
 
     backup = backup_once(path, out)
-    mutate(data)
+    try:
+        mutate(data)
+    except ValueError as exc:
+        out.fail(f"{path}: {exc}; leaving it alone.")
+        return False
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     out.ok(f"{path}{' (backup: ' + BACKUP_SUFFIX + ')' if backup else ''}")
@@ -673,15 +722,23 @@ def registration_problems() -> list[str]:
     """
     problems: list[str] = []
 
+    def mcp_entry(path: str) -> Any:
+        """The agent-link server entry, or None for any unreadable shape.
+
+        A hand-mangled config -- mcpServers as a list, a top-level array,
+        nesting past the parser's depth -- must read as "no entry" (which is
+        a reportable problem) rather than crash the doctor that exists to
+        explain it.
+        """
+        config = read_json_object(path)
+        if config is None:
+            return None
+        servers = config.get("mcpServers")
+        return servers.get("agent-link") if isinstance(servers, dict) else None
+
     claude_skill = os.path.join(CLAUDE_HOME, "skills", SKILL_DIR_NAME, "SKILL.md")
     if os.path.isfile(claude_skill):
-        entry = None
-        try:
-            with open(CLAUDE_JSON, encoding="utf-8") as fh:
-                entry = (json.load(fh).get("mcpServers") or {}).get("agent-link")
-        except (OSError, ValueError):
-            entry = None
-        if not entry:
+        if not mcp_entry(CLAUDE_JSON):
             problems.append(
                 "Claude Code has the agent-link skill installed but no MCP "
                 f"server registered in {CLAUDE_JSON}, so it has no link_* tools")
@@ -691,7 +748,7 @@ def registration_problems() -> list[str]:
         try:
             with open(CODEX_CONFIG, encoding="utf-8") as fh:
                 body = fh.read()
-        except OSError:
+        except (OSError, ValueError, RecursionError):
             body = ""
         if "mcp_servers.agent-link" not in body:
             problems.append(
@@ -700,30 +757,14 @@ def registration_problems() -> list[str]:
 
     omp_skill = os.path.join(OMP_SKILLS, SKILL_DIR_NAME, "SKILL.md")
     if os.path.isfile(omp_skill):
-        entry = None
-        try:
-            with open(OMP_MCP_CONFIG, encoding="utf-8") as fh:
-                raw = fh.read()
-            entry = (json.loads(raw).get("mcpServers") or {}).get("agent-link") \
-                if raw.strip() else None
-        except (OSError, ValueError):
-            entry = None
-        if not entry:
+        if not mcp_entry(OMP_MCP_CONFIG):
             problems.append(
                 "OMP has the agent-link skill installed but no MCP server "
                 f"registered in {OMP_MCP_CONFIG}, so it has no link_* tools")
 
     ag_skill = os.path.join(AG_SKILLS, SKILL_DIR_NAME, "SKILL.md")
     if os.path.isfile(ag_skill):
-        entry = None
-        try:
-            with open(AG_MCP_CONFIG, encoding="utf-8") as fh:
-                raw = fh.read()
-            entry = (json.loads(raw).get("mcpServers") or {}).get("agent-link") \
-                if raw.strip() else None
-        except (OSError, ValueError):
-            entry = None
-        if not entry:
+        if not mcp_entry(AG_MCP_CONFIG):
             problems.append(
                 "Antigravity has the agent-link skill installed but no MCP "
                 f"server registered in {AG_MCP_CONFIG}, so it has no link_* "
@@ -747,27 +788,17 @@ def switched_off_problems() -> list[str]:
     """
     problems: list[str] = []
 
-    def json_object(path: str) -> dict | None:
-        try:
-            with open(path, encoding="utf-8") as fh:
-                raw = fh.read()
-            if not raw.strip():
-                return {}
-            loaded = json.loads(raw)
-            return loaded if isinstance(loaded, dict) else None
-        except (OSError, ValueError):
-            return None
-
     # Antigravity: the MCP entry we write says disabled: false; somebody (or
     # some tool) flipping it to true leaves every tool gone with no error.
-    config = json_object(AG_MCP_CONFIG)
+    config = read_json_object(AG_MCP_CONFIG)
     if config is not None:
-        entry = (config.get("mcpServers") or {}).get("agent-link")
+        servers = config.get("mcpServers")
+        entry = servers.get("agent-link") if isinstance(servers, dict) else None
         if isinstance(entry, dict) and entry.get("disabled") is True:
             problems.append(
                 f"Antigravity's agent-link MCP server is disabled in "
                 f"{AG_MCP_CONFIG}, so it has no link_* tools")
-    hooks = json_object(AG_HOOKS)
+    hooks = read_json_object(AG_HOOKS)
     if hooks is not None:
         named = hooks.get(AG_HOOK_NAME)
         if isinstance(named, dict) and named.get("enabled") is False:
@@ -777,8 +808,10 @@ def switched_off_problems() -> list[str]:
 
     # OMP: the extension is the whole notification half. Keyed on the MCP
     # entry, which --skip-hook never writes alongside a missing extension.
-    omp = json_object(OMP_MCP_CONFIG)
-    if omp is not None and (omp.get("mcpServers") or {}).get("agent-link"):
+    omp = read_json_object(OMP_MCP_CONFIG)
+    servers = omp.get("mcpServers") if omp is not None else None
+    entry = servers.get("agent-link") if isinstance(servers, dict) else None
+    if isinstance(entry, dict):
         landing = os.path.join(OMP_EXTENSIONS, OMP_EXTENSION_NAME, "index.ts")
         if not os.path.isfile(landing):
             problems.append(
@@ -789,7 +822,6 @@ def switched_off_problems() -> list[str]:
             try:
                 with open(landing, encoding="utf-8") as fh:
                     written = fh.read()
-                entry = omp["mcpServers"]["agent-link"]
                 fresh = omp_extension_source(entry.get("command", ""),
                                              as_module=True)
                 fresh_path = omp_extension_source(entry.get("command", ""),
@@ -1357,7 +1389,13 @@ def install_omp(python: str, skip_hook: bool, out: Out,
 
     # An empty mcp.json means "created, never written"; everything in it is
     # preserved by the merge, open-computer-use included.
-    edit_json(OMP_MCP_CONFIG, add_server, out, empty_is_object=True)
+    if not edit_json(OMP_MCP_CONFIG, add_server, out, empty_is_object=True):
+        # No MCP server means no link_* tools, and an extension fetching into
+        # a session with nothing to answer with is a half install. Leave the
+        # rest alone; the problem is reported and a fix is one re-run away.
+        out.fail("OMP: the MCP server was not registered; skipping the "
+                 "extension too")
+        return
 
     if skip_hook:
         out.step("OMP: skipping the extension (--skip-hook)")
@@ -1416,7 +1454,10 @@ def install_antigravity(python: str, skip_hook: bool, out: Out,
 
     # A zero-byte mcp_config.json is what Antigravity itself writes on first
     # run; it is empty-is-object, and anything in it survives the merge.
-    edit_json(AG_MCP_CONFIG, add_server, out, empty_is_object=True)
+    if not edit_json(AG_MCP_CONFIG, add_server, out, empty_is_object=True):
+        out.fail("Antigravity: the MCP server was not registered; skipping "
+                 "the hook too")
+        return
 
     if skip_hook:
         out.step("Antigravity: skipping the notification hook (--skip-hook)")
@@ -1649,18 +1690,28 @@ def main(argv: list[str] | None = None) -> int:
         out.warn("The package did not install, so the MCP server and hook are")
         out.warn(f"registered by path into {LINK_ROOT}. Do not move or delete it.")
 
-    if "claude" in agents:
-        # The MCP env carries this home's control port, but the CLI reads
-        # config.json. Seed it so both agree.
-        seed_home_ctrl_port(CLAUDE_LINK_HOME, CLAUDE_CTRL_PORT, out)
-        install_claude(python, args.skip_hook, out, as_module)
-    if "codex" in agents:
-        seed_home_ctrl_port(CODEX_LINK_HOME, int(CODEX_CTRL_PORT), out)
-        install_codex(python, args.skip_hook, out, as_module)
-    if "omp" in agents:
-        install_omp(python, args.skip_hook, out, as_module)
-    if "antigravity" in agents:
-        install_antigravity(python, args.skip_hook, out, as_module)
+    # One installer, several hosts: a filesystem error on one (a read-only
+    # config dir, a file where a directory should be) must refuse that host
+    # and say so, not kill the process and silently skip every host after it.
+    seeded_ports = {
+        "claude": (CLAUDE_LINK_HOME, CLAUDE_CTRL_PORT),
+        "codex": (CODEX_LINK_HOME, int(CODEX_CTRL_PORT)),
+    }
+    for name, install_one in (
+        ("claude", install_claude), ("codex", install_codex),
+        ("omp", install_omp), ("antigravity", install_antigravity),
+    ):
+        if name not in agents:
+            continue
+        if name in seeded_ports:
+            # The MCP env carries this home's control port, but the CLI reads
+            # config.json. Seed it so both agree.
+            home, port = seeded_ports[name]
+            seed_home_ctrl_port(home, port, out)
+        try:
+            install_one(python, args.skip_hook, out, as_module)
+        except OSError as exc:
+            out.fail(f"{name}: {exc}")
 
     healthy = True
     if not args.no_diagnostics:

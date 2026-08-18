@@ -315,6 +315,122 @@ class TestSwitchedOffProblems(HostInstallerCase):
         self.assertEqual(self.install.switched_off_problems(), [])
 
 
+class TestNeverCrashOnABrokenConfig(HostInstallerCase):
+    """doctor reads files the user owns; it must never be the thing that
+    breaks on one. Every case here crashed an earlier version: `or {}` does
+    not replace a *truthy* list, the parser's depth limit raises
+    RecursionError rather than ValueError, and a mutate guard that raises
+    ValueError used to escape the installer instead of refusing."""
+
+    def test_mcp_servers_as_a_list_never_crashes_the_doctors(self) -> None:
+        for path in (self.install.AG_MCP_CONFIG, self.install.OMP_MCP_CONFIG):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"mcpServers": ["a"]}, fh)
+        self.assertEqual(self.install.switched_off_problems(), [])
+        self.assertEqual(self.install.registration_problems(), [])
+
+    def test_a_top_level_array_never_crashes_the_doctors(self) -> None:
+        for path in (self.install.AG_MCP_CONFIG, self.install.OMP_MCP_CONFIG):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump([1, 2, 3], fh)
+        self.assertEqual(self.install.switched_off_problems(), [])
+        self.assertEqual(self.install.registration_problems(), [])
+
+    def test_nesting_past_the_parser_depth_never_crashes_the_doctors(self) -> None:
+        path = self.install.OMP_MCP_CONFIG
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("[" * 200000 + "]" * 200000)
+        self.assertEqual(self.install.switched_off_problems(), [])
+        self.assertEqual(self.install.registration_problems(), [])
+
+    def test_invalid_utf8_never_crashes_the_doctors(self) -> None:
+        path = self.install.AG_MCP_CONFIG
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(b'{"mcpServers": {"keep": 1}, "x": "\xff\xfe"}')
+        self.assertEqual(self.install.switched_off_problems(), [])
+
+    def test_a_skill_with_a_broken_config_reports_missing_not_crash(self) -> None:
+        self.install.install_omp(PYTHON, skip_hook=True, out=self.out)
+        with open(self.install.OMP_MCP_CONFIG, "w", encoding="utf-8") as fh:
+            json.dump({"mcpServers": ["a"]}, fh)
+        problems = " ".join(self.install.registration_problems())
+        self.assertIn("no MCP server", problems)
+
+    def test_a_shape_the_installer_rejects_is_refused_not_fatal(self) -> None:
+        for path, install in ((self.install.OMP_MCP_CONFIG,
+                               self.install.install_omp),
+                              (self.install.AG_MCP_CONFIG,
+                               self.install.install_antigravity)):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"mcpServers": ["a"]}, fh)
+            install(PYTHON, skip_hook=False, out=self.out)  # must not raise
+            self.assertEqual(json.load(open(path))["mcpServers"], ["a"])
+
+    def test_a_refused_mcp_registration_writes_no_extension(self) -> None:
+        """A half install is worse than none: the extension would fetch into
+        a session with no link_* tools to answer with."""
+        os.makedirs(os.path.dirname(self.install.OMP_MCP_CONFIG), exist_ok=True)
+        with open(self.install.OMP_MCP_CONFIG, "w", encoding="utf-8") as fh:
+            fh.write("{ not json at all")
+        self.install.install_omp(PYTHON, skip_hook=False, out=self.out)
+        self.assertFalse(os.path.exists(self.install.OMP_EXTENSIONS))
+        self.assertTrue(self.out.problems)
+
+    def test_invalid_utf8_is_refused_not_fatal(self) -> None:
+        path = self.install.OMP_MCP_CONFIG
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(b'{"mcpServers": {}, "x": "\xff\xfe"}')
+        self.install.install_omp(PYTHON, skip_hook=True, out=self.out)  # no raise
+        self.assertTrue(self.out.problems)
+
+    def test_a_symlinked_config_is_followed_not_replaced(self) -> None:
+        """Dotfiles managers symlink configs. An atomic replace over the link
+        detaches the user's setup while the two files quietly diverge."""
+        real = os.path.join(self.home, "real-mcp.json")
+        with open(real, "w", encoding="utf-8") as fh:
+            json.dump({"mcpServers": {
+                "open-computer-use": {"command": "npx"}}}, fh)
+        os.makedirs(self.install.OMP_AGENT_DIR, exist_ok=True)
+        os.symlink(real, self.install.OMP_MCP_CONFIG)
+        self.install.install_omp(PYTHON, skip_hook=True, out=self.out)
+        self.assertTrue(os.path.islink(self.install.OMP_MCP_CONFIG),
+                        "the symlink itself was destroyed")
+        servers = self.read_json(real)["mcpServers"]
+        self.assertIn("agent-link", servers)
+        self.assertIn("open-computer-use", servers)
+
+    def test_a_backup_once_created_race_cannot_clobber_the_baseline(self) -> None:
+        """Two overlapping runs used to be able to back up the config the
+        other had just written. The exclusive create means the loser sees the
+        backup exist and keeps whatever the winner preserved."""
+        path = self.install.OMP_MCP_CONFIG
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"mcpServers": {"pristine": True}}, fh)
+        first = self.install.backup_once(path, self.out)
+        # A second run racing after the first wrote its merged config:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"mcpServers": {"agent-link": {"command": "x"}}}, fh)
+        second = self.install.backup_once(path, self.out)
+        self.assertEqual(first, second)
+        with open(second, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["mcpServers"], {"pristine": True})
+
+    def test_the_backup_is_created_private(self) -> None:
+        path = self.install.OMP_MCP_CONFIG
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({}, fh)
+        backup = self.install.backup_once(path, self.out)
+        self.assertEqual(os.stat(backup).st_mode & 0o777, 0o600)
+
+
 class TestAgentSelection(HostInstallerCase):
     def test_a_comma_list_selects_exactly_those_hosts(self) -> None:
         self.assertEqual(self.install.parse_agents("omp,antigravity"),
