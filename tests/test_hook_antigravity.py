@@ -271,5 +271,84 @@ class TestHomeIsolation(unittest.TestCase):
                          "messages are now read and nobody has seen them")
 
 
+class TestPostFetchFailuresAreNeverSilent(unittest.TestCase):
+    """Findings from the independent verification round: after the fetch,
+    every write to stdout is load-bearing, and a lost write is a lost
+    message. The two reachable classes are pinned here."""
+
+    def setUp(self) -> None:
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = os.path.join(self._tmp.name, "claude-link-antigravity")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_a_lone_surrogate_cannot_kill_the_answer(self) -> None:
+        # A surrogate that survives cleaning makes strict-UTF-8 print raise
+        # after the fetch. The answer must still reach stdout, with the
+        # mangled character replaced rather than the message destroyed.
+        import io
+        import json as json_mod
+        import types
+        import link.hook_notify as hn
+        from link.hook_antigravity import post_invocation_answer
+        notice = render_notice(
+            [{"room": "r", "from": "x", "text": "keep \ud800 me", "msg_id": "m"}],
+            0, None)
+        answer = post_invocation_answer(notice)
+        captured = io.BytesIO()
+        saved = sys.stdout
+        sys.stdout = types.SimpleNamespace(buffer=captured)  # type: ignore[assignment]
+        try:
+            hn.safe_print(json_mod.dumps(answer, ensure_ascii=False))
+        finally:
+            sys.stdout = saved
+        out = captured.getvalue().decode("utf-8")
+        self.assertIn("userMessage", out)
+        self.assertIn("keep", out)
+
+    def test_no_home_argument_means_no_fetch(self) -> None:
+        # Broken wiring (a dangling --home, or none) must refuse rather than
+        # resolve to whichever install owns the default home.
+        stub = StubDaemon(self.home, messages=[A_MESSAGE])
+        stub.start()
+        try:
+            environment = {"PATH": os.environ.get("PATH", ""), "HOME": self.home}
+            for argv in ([PYTHON, "-X", "utf8", HOOK, "--event", "stop"],
+                         [PYTHON, "-X", "utf8", HOOK, "--home", "--event", "stop"]):
+                with self.subTest(argv=argv[2:]):
+                    proc = subprocess.run(argv, input="{}\n", capture_output=True,
+                                           text=True, env=environment, timeout=30)
+                    self.assertEqual(proc.returncode, 0)
+                    self.assertEqual((proc.stdout or "").strip(), "")
+            self.assertEqual(stub.connections, [],
+                             "the hook fetched without being told which home "
+                             "is its own")
+        finally:
+            stub.stop()
+
+    def test_a_daemon_that_answers_too_late_says_so_on_stderr(self) -> None:
+        # The daemon marks messages read while building its response; a
+        # client that gives up first can never tell whether anything was
+        # consumed. That residue must be said out loud, on the channel no
+        # host feeds to the model.
+        stub = StubDaemon(self.home, messages=[A_MESSAGE], delay=1.2)
+        stub.start()
+        try:
+            environment = {"PATH": os.environ.get("PATH", ""), "HOME": self.home}
+            proc = subprocess.run(
+                [PYTHON, "-X", "utf8", HOOK, "--home", self.home,
+                 "--event", "stop"],
+                input="{}\n", capture_output=True, text=True, env=environment,
+                timeout=30)
+        finally:
+            stub.stop()
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("history", (proc.stderr or "").lower(),
+                      "a timed-out fetch is indistinguishable from an empty "
+                      "inbox and must point somewhere recoverable")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -43,7 +43,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # Absolute for the same reason as in hook_notify.py: run as a script by the
 # harness, so there is no parent package to import through.
-from link.hook_notify import fetch_inbox, home_from_argv, render_notice  # noqa: E402
+from link.hook_notify import (               # noqa: E402
+    fetch_inbox, home_from_argv, render_notice, safe_print,
+)
 
 STOP = "stop"
 POST_INVOCATION = "post-invocation"
@@ -87,6 +89,17 @@ def main() -> int:
     if event not in EVENTS:
         return 0
 
+    # For the same reason, a missing --home means refusing rather than
+    # guessing. This hook is new and its installer always passes --home, so
+    # an absent one is broken wiring, and a fetch without it would resolve
+    # to whichever install owns the default home -- another agent's inbox,
+    # read and marked and printed into the wrong session. A value that is
+    # itself a flag ("--home --event stop" with the path missing) is the
+    # same broken wiring wearing a moustache.
+    home = home_from_argv(sys.argv)
+    if not home or home.startswith("--"):
+        return 0
+
     # The payload on stdin names nothing this hook needs; drain it so the
     # writer is never left blocking on a full pipe.
     try:
@@ -95,12 +108,17 @@ def main() -> int:
     except Exception:
         pass
 
-    messages, unread_remaining = fetch_inbox(home_from_argv(sys.argv))
+    messages, unread_remaining = fetch_inbox(home)
     # event=None keeps the notice plain text: Antigravity's channels take the
     # message itself, not Claude Code's hookSpecificOutput envelope.
     notice = render_notice(messages, unread_remaining, None)
+    if not notice:
+        # Nothing was fetched, so nothing can be lost: an ordinary print,
+        # and whatever happens to it is harmless.
+        print("{}")
+        return 0
     answer = (stop_answer if event == STOP else post_invocation_answer)(notice)
-    print(json.dumps(answer, ensure_ascii=False))
+    safe_print(json.dumps(answer, ensure_ascii=False))
     return 0
 
 

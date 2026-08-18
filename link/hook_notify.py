@@ -141,13 +141,54 @@ def fetch_inbox(home: str | None) -> tuple[list[dict], int]:
     try:
         resp = client.call("inbox", limit=MAX_SHOWN, include_system=False,
                            timeout=TIMEOUT)
-    except LinkClientError:
-        return [], 0  # daemon not running: stay silent and fast
+    except LinkClientError as exc:
+        # A refused connection is the ordinary no-daemon case: silent and
+        # fast, exactly as every hook's constraints demand. A *timeout* is
+        # different -- the daemon was there and did not answer in TIME.
+        # The daemon marks messages read while building the response, so a
+        # response that arrives after the client gave up may already have
+        # consumed them, and from the outside that is indistinguishable from
+        # an empty inbox. That residue is recoverable only through
+        # link_history, so it is said on stderr (which no host feeds to the
+        # model) rather than swallowed with the rest.
+        if "did not answer" in str(exc):
+            try:
+                print(f"agent-link: {exc}; if messages were pending they are "
+                      "marked read -- `agent-link history` has them.",
+                      file=sys.stderr)
+            except Exception:
+                pass
+        return [], 0
     except Exception:
         return [], 0
 
     messages = (resp or {}).get("messages") or []
     return messages, (resp or {}).get("unread_remaining") or 0
+
+
+def safe_print(text: str) -> None:
+    """stdout that cannot throw, for after the fetch.
+
+    A lone surrogate in a message body survives every cleaning hop and makes
+    `print` raise UnicodeEncodeError under strict UTF-8 -- after the fetch
+    that produced it, which is the one moment a lost write means a lost
+    message. Encoding with `replace` costs a mangled character in an
+    already-mangled message; the alternative is destroying it.
+    """
+    try:
+        sys.stdout.buffer.write((text + "\n").encode("utf-8", "replace"))
+        sys.stdout.buffer.flush()
+    except (OSError, ValueError):
+        # Broken pipe and friends: the reader is gone. The messages are
+        # marked read and nobody will see them; say so where a human or a
+        # log can find it, because this is otherwise indistinguishable from
+        # "nothing new".
+        try:
+            print("agent-link: could not write the notification after "
+                  "fetching (reader closed); messages are marked read -- "
+                  "`agent-link history` has them.", file=sys.stderr)
+        except Exception:
+            pass
 
 
 def main() -> int:
@@ -166,7 +207,7 @@ def main() -> int:
     messages, unread_remaining = fetch_inbox(home_from_argv(sys.argv))
     notice = render_notice(messages, unread_remaining, event)
     if notice:
-        print(notice)
+        safe_print(notice)
     return 0
 
 
