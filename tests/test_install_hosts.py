@@ -246,9 +246,15 @@ class TestOMP(HostInstallerCase):
         self.assertIn("triggerTurn: true } : options", source)
         # The child runs isolated (-I) from the extension's own directory,
         # so a `link/` directory in the workspace can neither shadow the
-        # package nor plant code.
-        self.assertIn('"-I", ...HOOK_ARGS', source)
+        # package nor plant code; UTF-8 is forced on the command line
+        # because -I ignores the environment.
+        self.assertIn('"-I", "-X", "utf8", ...HOOK_ARGS', source)
         self.assertIn("cwd: EXT_DIR", source)
+        # Exactly one respawn timer may be alive at a time: a failed spawn
+        # emits both "error" and "close", and independent scheduling there
+        # doubled the timer count every backoff round.
+        self.assertIn("if (wakeTimer) clearTimeout(wakeTimer);", source)
+        self.assertIn("if (wakeChild) return;", source)
 
     def test_the_fallback_form_names_the_files(self) -> None:
         self.install.install_omp(PYTHON, skip_hook=False, out=self.out,

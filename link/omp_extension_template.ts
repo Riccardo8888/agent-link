@@ -25,8 +25,9 @@ import { spawn, type ChildProcess } from "node:child_process";
 const PYTHON = __AGENT_LINK_PYTHON__;
 const LINK_HOME = __AGENT_LINK_HOME__;
 const CTRL_PORT = __AGENT_LINK_CTRL_PORT__;
-// ["-X", "utf8", "-m", "link.hook_notify"] normally; the absolute path
-// fallback exactly when the package did not install.
+// ["-m", "link.hook_notify"] normally; the absolute path fallback exactly
+// when the package did not install. UTF-8 is forced on the command line,
+// because -I ignores PYTHON* environment variables entirely.
 const HOOK_ARGS = __AGENT_LINK_HOOK_ARGS__;
 // Same form decision, for `link.cli` (the /link command and the wake loop).
 const CLI_ARGS = __AGENT_LINK_CLI_ARGS__;
@@ -60,7 +61,6 @@ function childEnv(): Record<string, string> {
 	}
 	env.CLAUDE_LINK_HOME = LINK_HOME;
 	env.CLAUDE_LINK_CTRL_PORT = CTRL_PORT;
-	env.PYTHONUTF8 = "1";
 	return env;
 }
 
@@ -69,7 +69,7 @@ function inboxNotice(log?: (m: string) => void): Promise<string> {
 	return new Promise((resolve) => {
 		let child: ChildProcess;
 		try {
-			child = spawn(PYTHON, ["-I", ...HOOK_ARGS, "--home", LINK_HOME], {
+			child = spawn(PYTHON, ["-I", "-X", "utf8", ...HOOK_ARGS, "--home", LINK_HOME], {
 				stdio: ["ignore", "pipe", "ignore"],
 				env: childEnv(),
 				cwd: EXT_DIR,
@@ -214,8 +214,22 @@ export default function agentLinkExtension(api: any) {
 		}
 	};
 
+	// The one place a respawn is ever scheduled. A failed spawn emits BOTH
+	// an "error" and a "close" for the same child, so handlers scheduling
+	// timers independently doubled the live count every backoff round --
+	// an exponential timer storm that took down the whole OMP session.
+	// Clear-before-set keeps exactly one timer alive no matter how many
+	// events a dying child produces.
+	const scheduleWake = (delay: number) => {
+		if (wakeTimer) clearTimeout(wakeTimer);
+		wakeTimer = setTimeout(spawnWake, delay);
+	};
+
 	const spawnWake = () => {
 		if (shuttingDown) return;
+		// Re-entrancy guard: with timers from a previous round still firing
+		// (or two hosts of events racing), at most one wake child lives.
+		if (wakeChild) return;
 		const startedAt = Date.now();
 		let child: ChildProcess;
 		try {
@@ -225,13 +239,13 @@ export default function agentLinkExtension(api: any) {
 				cwd: EXT_DIR,
 			});
 		} catch {
-			wakeTimer = setTimeout(spawnWake, WAKE_BACKOFF_MS);
+			scheduleWake(WAKE_BACKOFF_MS);
 			return;
 		}
 		wakeChild = child;
 		child.on("error", () => {
 			wakeChild = null;
-			wakeTimer = setTimeout(spawnWake, WAKE_BACKOFF_MS);
+			scheduleWake(WAKE_BACKOFF_MS);
 		});
 		child.on("close", (code) => {
 			wakeChild = null;
@@ -247,8 +261,7 @@ export default function agentLinkExtension(api: any) {
 			// only moments is a child that cannot run at all, and respawning
 			// that at 250 ms is a spawn storm -- back off instead.
 			const lived = Date.now() - startedAt;
-			const delay = code !== 0 && lived < 2000 ? WAKE_BACKOFF_MS : 250;
-			wakeTimer = setTimeout(spawnWake, delay);
+			scheduleWake(code !== 0 && lived < 2000 ? WAKE_BACKOFF_MS : 250);
 		});
 	};
 
