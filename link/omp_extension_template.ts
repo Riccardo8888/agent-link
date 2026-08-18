@@ -31,12 +31,17 @@ const HOOK_ARGS = __AGENT_LINK_HOOK_ARGS__;
 // Same form decision, for `link.cli` (the /link command and the wake loop).
 const CLI_ARGS = __AGENT_LINK_CLI_ARGS__;
 
-// Generous around the hook's own ~300 ms inbox budget: this bounds a stuck
-// child, not the common path.
-const SPAWN_TIMEOUT_MS = 2000;
+// Generous around the hook's own budget on purpose. The hook's inbox call
+// is capped at ~300 ms, but a daemon that is unreachable-without-refusing
+// can hold the *connect* for up to 1.5 s, and a busy machine stretches
+// interpreter startup too. The fetch marks messages read before any stdout
+// is written, so a kill that lands mid-run destroys them — this timer must
+// sit comfortably above the hook's worst case, not scrape it.
+const SPAWN_TIMEOUT_MS = 4000;
 const WAKE_WINDOW_S = 20;
-// A wake child that dies instantly N times in a row gets one slow retry
-// rather than a fork bomb.
+// A wake child that dies instantly in a loop (broken daemon.json, a python
+// that will not start) must not be respawned at 250 ms forever: after a
+// fast failure it waits one slow round before trying again.
 const WAKE_BACKOFF_MS = 30000;
 
 const MESSAGE_TYPE = "agent-link";
@@ -187,6 +192,7 @@ export default function agentLinkExtension(api: any) {
 
 	const spawnWake = () => {
 		if (shuttingDown) return;
+		const startedAt = Date.now();
 		let child: ChildProcess;
 		try {
 			child = spawn(PYTHON, ["-X", "utf8", ...CLI_ARGS, "wake", "--timeout", String(WAKE_WINDOW_S)], {
@@ -211,8 +217,13 @@ export default function agentLinkExtension(api: any) {
 				// continuation itself.
 				deliver(api, { triggerTurn: true }, log);
 			}
-			// Exit 1 is the ordinary window-expired case: respawn at once.
-			wakeTimer = setTimeout(spawnWake, 250);
+			// Exit 1 is the ordinary window-expired case (the child lived
+			// out its ~20 s window): respawn at once. A non-zero exit after
+			// only moments is a child that cannot run at all, and respawning
+			// that at 250 ms is a spawn storm -- back off instead.
+			const lived = Date.now() - startedAt;
+			const delay = code !== 0 && lived < 2000 ? WAKE_BACKOFF_MS : 250;
+			wakeTimer = setTimeout(spawnWake, delay);
 		});
 	};
 
