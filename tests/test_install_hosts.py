@@ -149,8 +149,12 @@ class TestAntigravity(HostInstallerCase):
             json.dump(mine, fh)
         self.install.install_antigravity(PYTHON, skip_hook=False, out=self.out)
         hooks = self.read_json(self.install.AG_HOOKS)
-        self.assertIn("lint-checker", hooks)
         self.assertIn("agent-link", hooks)
+        # Key presence alone would let a mangled neighbor pass: the
+        # matcher, the command and the nesting must all survive.
+        kept = hooks["lint-checker"]["PostToolUse"][0]
+        self.assertEqual(kept["matcher"], "run_command")
+        self.assertEqual(kept["hooks"][0]["command"], "./lint.sh")
 
     def test_skip_hook_writes_the_server_and_no_hook(self) -> None:
         self.install.install_antigravity(PYTHON, skip_hook=True, out=self.out)

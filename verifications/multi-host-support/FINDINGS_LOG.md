@@ -9,44 +9,77 @@ Tally by component per round, not just totals.
   skipped, 1 warning (pre-existing SyntaxWarning, upstream's), 3 subtests,
   7:54 on this machine.
 - Delivery channels verified EMPIRICALLY against the real harnesses before
-  writing hook code (per BUILD_BRIEF §2):
-  - Antigravity agy 1.1.13: PostInvocation `injectSteps:[{userMessage}]` +
-    `terminationBehavior: force_continue` → model quoted token.
-  - Antigravity agy 1.1.13: Stop `{decision:"continue", reason}` → model
-    quoted token from reason; loop continued.
-  - Antigravity hooks.json schema is NAMED hooks (top-level keys are hook
-    names) — the flat event-name shape from the docs does NOT load
-    (`loaded 0 named hooks from 1 hooks.json file(s)`). Docs corrected in
-    code comments.
-  - Antigravity spawns MCP servers eagerly and HONORS the `env` field in
-    mcp_config.json (probe: injected AL_PROBE_VAR reached the child).
-  - OMP 17.3.5: `api.sendMessage({customType, content}, {deliverAs:"steer"})`
-    at before_agent_start → model quoted token.
-  - OMP 17.3.5: session_stop `{continue:true, additionalContext}` → model
-    quoted token; session continued.
-  - OMP `--no-extensions` is a CLI flag, NOT a persisted setting (contrary
-    to BUILD_BRIEF's assumption) — no config for doctor to read; documented
-    in switched_off_problems instead.
-- End-to-end (isolated fixture, real binaries): ryan-peer CLI → local bare
-  git transport → omp daemon → generated extension (native discovery, no
-  config edit) → python hook fetch → sendMessage steer → GLM model quoted
-  `E2E-MARKER-7f3a` and correctly treated the fenced peer content as data.
-- Tests proven able to fail: 5 deliberate mutations (stop-answer delivery,
-  --home isolation, mcp.json merge, triggerTurn wake channel, unknown-event
-  fetch guard) each turned the covering test red; reverted green.
+  writing hook code (per BUILD_BRIEF §2): Antigravity injectSteps +
+  force_continue; Antigravity Stop reason on a continued loop; OMP
+  sendMessage steer; OMP session_stop {continue, additionalContext}. All
+  four: model quoted the token.
+- Antigravity hooks.json is NAMED hooks (docs' flat shape loads zero hooks);
+  MCP servers spawn eagerly and the `env` field is honored; mcp_config.json
+  ships zero-byte. OMP's `--no-extensions` is CLI-only, not persisted.
+- End-to-end (isolated fixture): CLI peer → bare-git transport → daemon →
+  natively-discovered extension → python hook → sendMessage steer → model
+  quoted E2E-MARKER and treated the fence as data.
+- Tests proven able to fail: 7 mutations across the rounds, each red.
 
 ## Round 0 — in-house red team (same-model, parallel)
 
-Dimensions dispatched:
-1. Message-swallowing / delivery-channel correctness (agent A)
-2. Installer safety / config preservation (agent B)
-3. Process lifecycle / resources / latency (agent C)
+**install.py: 3 CRITICAL / 3 HIGH / 3 MEDIUM / 5 LOW (all reproduced)**
+- C1/C2 doctor AttributeError on mcpServers-as-list / top-level array →
+  FIXED 82429eb (read_json_object + isinstance guards)
+- C3 RecursionError escapes except-ValueError → FIXED 82429eb
+- H1 ValueError from mutate escapes installer (crash, aborts later hosts) →
+  FIXED 82429eb (refuse-and-return)
+- H2 UnicodeDecodeError on read → FIXED 82429eb
+- H3 backup_once TOCTOU under concurrent runs → FIXED 82429eb (O_EXCL)
+- M1 symlinked config replaced by regular file → FIXED 82429eb (realpath)
+- M2 half-install after refused MCP merge → FIXED 82429eb (skip extension)
+- M3 PermissionError/NotADirectoryError crash → FIXED 82429eb (per-host
+  OSError catch in main)
+- L1 BOM refused (safe refusal, documented); L2 PATH-fooling detection
+  (documented); L3 relative PI_CODING_AGENT_DIR honored verbatim
+  (documented); L4 managed hooks key replaced wholesale (by design); L5
+  duplicate JSON keys collapsed (pre-existing ambiguity). Accepted as-is.
+- Held under attack: edit_json never overwrote an unparseable file;
+  atomicity (3307 concurrent reads, 0 partial); omp_extension_source
+  injection-proof (11 hostile interpreter paths, deno-checked);
+  mcp_entry KeyError unreachable; named-hook merge preserves third parties;
+  agent-kind consumers all generic; sequential re-runs keep first backup.
 
-Status: in flight.
+**hook paths (swallowing): 2 CRITICAL / 4 HIGH / 2 MEDIUM (all reproduced)**
+- F1 slow-daemon race (mark-read during dispatch, 0.3 s client budget, both
+  hosts): hook-side stderr signal FIXED e8d9f51; protocol-level rollback is
+  upstream's (posted to issue #1 as a comment)
+- F2 lone-surrogate poison (daemon reply encode raises after mark-read;
+  crash-loops wake child): hook-side safe_print FIXED e8d9f51; wake
+  fast-fail backoff FIXED 306eb60; daemon-side encode hardening upstream's
+  (stock clients cannot send it; posted to issue #1)
+- F3 SPAWN_TIMEOUT_MS=2000 < hook worst case (~1.9 s) → FIXED 306eb60
+  (4000 ms) + kill-after-fetch logging FIXED 64dfed1
+- F4 OMP sendMessage failures are async, bypass the catch → documented in
+  template comment FIXED 64dfed1 (cannot be caught; OMP reports to
+  stderr/RPC itself; recovery via link_history)
+- F5 OMP discards session_stop results (abort, generation change,
+  continuation cap 8, subagent sessions) → ACCEPTED residual (OMP platform
+  behavior; rare paths; recovery via link_history) — recorded as caveat
+- F6 steer delivered after stream-end is marooned (no queue, no turn) →
+  FIXED 64dfed1 (isIdle switch to triggerTurn)
+- F7 workspace link/ dir shadows the module (silent dead hook; planted-code
+  execution — verified: planted link/__init__.py EXECUTES without -I) →
+  FIXED 64dfed1 (-I + cwd=EXT_DIR on OMP spawns; -I in the AG hook command;
+  verified the shadow no longer executes)
+- F8 stdout chunk-split corruption unreachable (<PIPE_BUF); U+2028 in
+  Antigravity stdout unverifiable without the binary → caveats
 
-Full suite after all changes: **529 passed, 22 skipped, 3 subtests, 6:19** —
-baseline 487 + 42 new, zero regressions.
+## Round 1 — independent verifier (GLM-5.2 via omp, 4-brief fanout)
 
-## Round 1 — independent verifier (GLM-5.2 via omp)
+| concern | verdict | notes |
+|---|---|---|
+| 1 swallowing invariant | GO (0C/1H/2M) | H1+M2+M3 = the F1/F2-class findings; all fixed in e8d9f51 / 64dfed1 |
+| 2 installer merges | GO (0C/0H) | ran pre-fix HEAD; the red team's crashes were fixed after |
+| 3 OMP extension | TIMEOUT ×2 | brief too broad (live-omp probes) — re-split for round 2 |
+| 4 test honesty | GO (0C/0H) | mutations independently reproduced red |
 
-Status: pending red-team triage.
+## Round 2 — delta verification (GLM-5.2, 2 narrowed briefs)
+
+- r2-omp-extension-lifecycle: in flight
+- r2-fixes-verify (all 9 confirmed findings closed?): in flight
