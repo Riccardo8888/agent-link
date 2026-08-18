@@ -117,12 +117,40 @@ def render_notice(messages: list[dict], unread_remaining: int,
     }, ensure_ascii=False)
 
 
-def main() -> int:
+def fetch_inbox(home: str | None) -> tuple[list[dict], int]:
+    """The one inbox check every hook entry point shares.
+
+    Fetching marks messages read, so this is the only code that may do it:
+    every harness adapter calls here and nowhere else, which is what keeps
+    "fetching marks read" a single implementation instead of one per host.
+
+    Fetches exactly what gets delivered. Draining twenty and rendering three
+    would mark seventeen messages read that nobody ever saw -- and since they
+    are read, link_inbox would never return them either.
+    """
     # Before anything imports the client, which resolves its daemon from here.
-    home = home_from_argv(sys.argv)
     if home:
         os.environ["CLAUDE_LINK_HOME"] = home
 
+    try:
+        from link.client import ControlClient, LinkClientError
+    except Exception:
+        return [], 0
+
+    client = ControlClient(timeout=TIMEOUT)
+    try:
+        resp = client.call("inbox", limit=MAX_SHOWN, include_system=False,
+                           timeout=TIMEOUT)
+    except LinkClientError:
+        return [], 0  # daemon not running: stay silent and fast
+    except Exception:
+        return [], 0
+
+    messages = (resp or {}).get("messages") or []
+    return messages, (resp or {}).get("unread_remaining") or 0
+
+
+def main() -> int:
     # The hook payload arrives on stdin. It names the event, which decides how
     # the answer has to be written -- but a malformed or absent payload must
     # never be worth failing over.
@@ -135,25 +163,8 @@ def main() -> int:
     except Exception:
         pass
 
-    try:
-        from link.client import ControlClient, LinkClientError
-    except Exception:
-        return 0
-
-    client = ControlClient(timeout=TIMEOUT)
-    try:
-        # Fetch exactly what gets printed. Draining twenty and rendering three
-        # would mark seventeen messages read that nobody ever saw -- and since
-        # they are read, link_inbox would never return them either.
-        resp = client.call("inbox", limit=MAX_SHOWN, include_system=False,
-                           timeout=TIMEOUT)
-    except LinkClientError:
-        return 0  # daemon not running: stay silent and fast
-    except Exception:
-        return 0
-
-    messages = (resp or {}).get("messages") or []
-    notice = render_notice(messages, (resp or {}).get("unread_remaining") or 0, event)
+    messages, unread_remaining = fetch_inbox(home_from_argv(sys.argv))
+    notice = render_notice(messages, unread_remaining, event)
     if notice:
         print(notice)
     return 0
