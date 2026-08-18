@@ -31,6 +31,13 @@ const HOOK_ARGS = __AGENT_LINK_HOOK_ARGS__;
 // Same form decision, for `link.cli` (the /link command and the wake loop).
 const CLI_ARGS = __AGENT_LINK_CLI_ARGS__;
 
+// The directory this extension lives in, used as the cwd of every child so
+// that a `link/` directory in whatever workspace omp was started from cannot
+// shadow the installed package on Python's module path (and cannot execute
+// planted code as this user). `-I` on the interpreter closes the same hole
+// on the path side.
+const EXT_DIR = import.meta.dir ?? ".";
+
 // Generous around the hook's own budget on purpose. The hook's inbox call
 // is capped at ~300 ms, but a daemon that is unreachable-without-refusing
 // can hold the *connect* for up to 1.5 s, and a busy machine stretches
@@ -58,13 +65,14 @@ function childEnv(): Record<string, string> {
 }
 
 /** Run the Python hook; resolve its stdout, or "" if anything goes wrong. */
-function inboxNotice(): Promise<string> {
+function inboxNotice(log?: (m: string) => void): Promise<string> {
 	return new Promise((resolve) => {
 		let child: ChildProcess;
 		try {
-			child = spawn(PYTHON, [...HOOK_ARGS, "--home", LINK_HOME], {
+			child = spawn(PYTHON, ["-I", ...HOOK_ARGS, "--home", LINK_HOME], {
 				stdio: ["ignore", "pipe", "ignore"],
 				env: childEnv(),
+				cwd: EXT_DIR,
 			});
 		} catch {
 			resolve("");
@@ -75,6 +83,11 @@ function inboxNotice(): Promise<string> {
 			try {
 				child.kill();
 			} catch {}
+			// A killed child may already have fetched: the fetch marks
+			// messages read before anything reaches stdout, so this is the
+			// one timeout that can lose mail. Say so, where a log can find
+			// it -- silence here is indistinguishable from "nothing new".
+			log?.(`agent-link: killed the hook child after ${SPAWN_TIMEOUT_MS}ms; if it had fetched, those messages are marked read -- agent-link history has them`);
 			resolve("");
 		}, SPAWN_TIMEOUT_MS);
 		child.stdout?.on("data", (d: Buffer) => {
@@ -96,9 +109,10 @@ function runCli(args: string[], timeoutMs: number): Promise<string> {
 	return new Promise((resolve) => {
 		let child: ChildProcess;
 		try {
-			child = spawn(PYTHON, ["-X", "utf8", ...CLI_ARGS, ...args], {
+			child = spawn(PYTHON, ["-I", "-X", "utf8", ...CLI_ARGS, ...args], {
 				stdio: ["ignore", "pipe", "pipe"],
 				env: childEnv(),
+				cwd: EXT_DIR,
 			});
 		} catch {
 			resolve("");
@@ -125,16 +139,26 @@ function runCli(args: string[], timeoutMs: number): Promise<string> {
 	});
 }
 
-function deliver(api: any, options: { triggerTurn?: boolean; deliverAs?: string }, log: (m: string) => void): void {
+function deliver(api: any, options: { triggerTurn?: boolean; deliverAs?: string }, log: (m: string) => void, isIdle?: () => boolean): void {
 	// Deliberately sequential: fetch first, deliver immediately after, and
-	// nothing in between. The fetch marks messages read; if delivery then
-	// throws, those messages are gone -- so the failure is logged loudly
-	// rather than swallowed, because silence here is indistinguishable from
-	// "nothing new".
-	void inboxNotice().then((notice) => {
+	// nothing in between. The fetch marks messages read, so anything that
+	// loses the delivery afterwards has destroyed the message. The sync
+	// throw is logged; the async ones OMP reports itself (stderr in print
+	// mode, an RPC event to the host) -- neither reaches the model, so
+	// `agent-link history` is the recovery path in every case.
+	void inboxNotice(log).then((notice) => {
 		if (!notice) return;
+		// A steer message lands in the *live* turn; delivered after the
+		// stream has ended, it is appended with no queue and no turn, and
+		// the session can stop without the model ever being prompted. If
+		// the session is idle by the time the fetch answers, start a turn
+		// instead -- a late steer is a lost message, a late turn is just a
+		// late one.
+		const late = options.deliverAs === "steer" && !options.triggerTurn
+			&& isIdle && isIdle();
+		const chosen = late ? { ...options, triggerTurn: true } : options;
 		try {
-			api.sendMessage({ customType: MESSAGE_TYPE, content: notice, display: true }, options);
+			api.sendMessage({ customType: MESSAGE_TYPE, content: notice, display: true }, chosen);
 		} catch (err) {
 			log(`agent-link: delivery failed after fetching (messages are marked read and will need link_history): ${String(err)}`);
 		}
@@ -152,18 +176,18 @@ export default function agentLinkExtension(api: any) {
 	//    which is what lets two agents coordinate with nobody relaying;
 	//    before_agent_start catches whatever landed while nobody was looking.
 	//    A steer message lands in the live turn.
-	api.on("before_agent_start", () => {
-		deliver(api, { deliverAs: "steer" }, log);
+	api.on("before_agent_start", (_event: any, ctx: any) => {
+		deliver(api, { deliverAs: "steer" }, log, () => ctx?.isIdle?.());
 	});
-	api.on("tool_result", () => {
-		deliver(api, { deliverAs: "steer" }, log);
+	api.on("tool_result", (_event: any, ctx: any) => {
+		deliver(api, { deliverAs: "steer" }, log, () => ctx?.isIdle?.());
 	});
 
 	// 2. A stopping agent. This is the capability Claude Code lacks: the
 	//    peer replied while this agent was winding down, so it keeps going
 	//    with the message as additional context.
 	api.on("session_stop", async () => {
-		const notice = await inboxNotice();
+		const notice = await inboxNotice(log);
 		if (!notice) return undefined;
 		return { continue: true, additionalContext: notice };
 	});
@@ -195,9 +219,10 @@ export default function agentLinkExtension(api: any) {
 		const startedAt = Date.now();
 		let child: ChildProcess;
 		try {
-			child = spawn(PYTHON, ["-X", "utf8", ...CLI_ARGS, "wake", "--timeout", String(WAKE_WINDOW_S)], {
+			child = spawn(PYTHON, ["-I", "-X", "utf8", ...CLI_ARGS, "wake", "--timeout", String(WAKE_WINDOW_S)], {
 				stdio: ["ignore", "ignore", "ignore"],
 				env: childEnv(),
+				cwd: EXT_DIR,
 			});
 		} catch {
 			wakeTimer = setTimeout(spawnWake, WAKE_BACKOFF_MS);

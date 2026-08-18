@@ -114,6 +114,9 @@ class TestAntigravity(HostInstallerCase):
                                ("Stop", named["Stop"][0])):
             command = handler["command"]
             self.assertIn("-m link.hook_antigravity", command, event)
+            # Isolated mode: a `link/` directory in the directory Antigravity
+            # runs the hook from must not shadow the package or plant code.
+            self.assertIn(" -I ", command, event)
             self.assertIn("--home", command, event)
             self.assertIn(self.install.AG_LINK_HOME, command, event)
             self.assertIn(f"--event {'post-invocation' if event == 'PostInvocation' else 'stop'}",
@@ -231,6 +234,17 @@ class TestOMP(HostInstallerCase):
         # second client written in TypeScript.
         self.assertIn('"--home", LINK_HOME', source)
         self.assertNotIn('"op": "inbox"', source)
+        # A steer delivered after the stream ended is appended with no queue
+        # and no turn -- the message would sit where the model never looks.
+        # When the fetch answers and the session is idle, a turn is started
+        # instead.
+        self.assertIn("const late =", source)
+        self.assertIn("triggerTurn: true } : options", source)
+        # The child runs isolated (-I) from the extension's own directory,
+        # so a `link/` directory in the workspace can neither shadow the
+        # package nor plant code.
+        self.assertIn('"-I", ...HOOK_ARGS', source)
+        self.assertIn("cwd: EXT_DIR", source)
 
     def test_the_fallback_form_names_the_files(self) -> None:
         self.install.install_omp(PYTHON, skip_hook=False, out=self.out,

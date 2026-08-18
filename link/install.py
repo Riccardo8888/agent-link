@@ -1427,7 +1427,13 @@ def antigravity_hook_command(python: str, home: str, event: str,
                              as_module: bool = True) -> str:
     target = ("-m", "link.hook_antigravity") if as_module else (HOOK_ANTIGRAVITY,)
     return " ".join(shell_quote(part) for part in (
-        python, "-X", "utf8", *target, "--home", home, "--event", event,
+        # -I so that a `link/` directory in whatever directory Antigravity
+        # runs the hook from cannot shadow the installed package on the
+        # module path -- or plant code that runs as this user. The home and
+        # the event ride as arguments, so isolated mode's ignored
+        # environment costs nothing here; -X utf8 is passed because -I
+        # implies ignoring PYTHONUTF8 too.
+        python, "-I", "-X", "utf8", *target, "--home", home, "--event", event,
     ))
 
 
