@@ -455,6 +455,49 @@ class TestNeverCrashOnABrokenConfig(HostInstallerCase):
         self.assertEqual(os.stat(backup).st_mode & 0o777, 0o600)
 
 
+class TestTheTeamworkSkill(HostInstallerCase):
+    """Conduct skill, installed beside the mechanics skill. The load-bearing
+    property is TEAM.md: it is the team's own file, created once and never
+    overwritten, and never nagged about -- protecting it is what makes using
+    it safe."""
+
+    def test_installs_both_skills_and_the_team_file(self) -> None:
+        self.install.install_skill(self.install.OMP_SKILLS, out=self.out)
+        root = os.path.join(self.install.OMP_SKILLS, "agent-link-teamwork")
+        self.assertTrue(os.path.isfile(os.path.join(root, "SKILL.md")))
+        self.assertTrue(os.path.isfile(os.path.join(root, "TEAM.md")))
+
+    def test_the_teams_own_file_survives_a_reinstall(self) -> None:
+        self.install.install_skill(self.install.OMP_SKILLS, out=self.out)
+        team_md = os.path.join(self.install.OMP_SKILLS, "agent-link-teamwork", "TEAM.md")
+        with open(team_md, "w", encoding="utf-8") as fh:
+            fh.write("orchard-academy: max owns services, ryan owns website\n")
+        for _ in range(2):
+            self.install.install_skill(self.install.OMP_SKILLS, out=self.out)
+        self.assertIn("ryan owns website", self.read(team_md))
+
+    def test_the_teams_own_file_is_never_stale_and_never_refreshed(self) -> None:
+        self.install.install_skill(self.install.OMP_SKILLS, out=self.out)
+        team_md = os.path.join(self.install.OMP_SKILLS, "agent-link-teamwork", "TEAM.md")
+        with open(team_md, "w", encoding="utf-8") as fh:
+            fh.write("anything at all")
+        self.assertEqual(self.install.stale_skills(), [])
+        refreshed = self.install.refresh_skills()
+        self.assertNotIn(team_md, refreshed)
+        self.assertIn("anything at all", self.read(team_md))
+
+    def test_the_teamwork_skill_itself_is_staleness_checked(self) -> None:
+        self.install.install_skill(self.install.OMP_SKILLS, out=self.out)
+        landing = os.path.join(self.install.OMP_SKILLS, "agent-link-teamwork", "SKILL.md")
+        with open(landing, "w", encoding="utf-8") as fh:
+            fh.write("hand-edited protocol")
+        self.assertIn(landing, self.install.stale_skills())
+        self.assertIn(landing, self.install.refresh_skills())
+        with open(self.install.TEAMWORK_SKILL_SRC, "rb") as src, \
+                open(landing, "rb") as fh:
+            self.assertEqual(fh.read(), src.read())
+
+
 class TestAgentSelection(HostInstallerCase):
     def test_a_comma_list_selects_exactly_those_hosts(self) -> None:
         self.assertEqual(self.install.parse_agents("omp,antigravity"),

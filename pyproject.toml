@@ -37,7 +37,7 @@ packages = ["link"]
 # into ~/.claude/skills/. It lives inside the package so that an install from a
 # URL carries it, which is what lets there be no clone to keep. The OMP
 # extension template is the same story for ~/.omp/agent/extensions/.
-link = ["SKILL.md", "omp_extension_template.ts"]
+link = ["SKILL.md", "teamwork_SKILL.md", "TEAMWORK_TEAM.md", "omp_extension_template.ts"]
 
 [tool.setuptools.dynamic]
 version = { attr = "link.__version__" }

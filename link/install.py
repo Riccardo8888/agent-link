@@ -142,6 +142,15 @@ OMP_EXTENSION_TEMPLATE = os.path.join(PACKAGE_ROOT, "omp_extension_template.ts")
 # Inside the package, so that an install from a URL carries it and there is no
 # clone for it to be missing from.
 SKILL_SRC = os.path.join(PACKAGE_ROOT, "SKILL.md")
+# The conduct companion to the skill: cadence, message shape, waiting
+# behaviour. Installed beside it under its own name, so it loads on demand
+# and never competes with the mechanics skill.
+TEAMWORK_SKILL_SRC = os.path.join(PACKAGE_ROOT, "teamwork_SKILL.md")
+# Written once, never refreshed and never staleness-checked: this one is the
+# team's own file, and protecting it would stop people using it.
+TEAMWORK_TEAM_SRC = os.path.join(PACKAGE_ROOT, "TEAMWORK_TEAM.md")
+TEAMWORK_SKILL_DIR_NAME = "agent-link-teamwork"
+TEAMWORK_TEAM_NAME = "TEAM.md"
 
 
 # --------------------------------------------------------------------------- #
@@ -414,7 +423,8 @@ def check_layout(out: Out) -> bool:
     the package itself would not install.
     """
     missing = [p for p in (MCP_SERVER, HOOK_SCRIPT, HOOK_ANTIGRAVITY,
-                           OMP_EXTENSION_TEMPLATE, SKILL_SRC)
+                           OMP_EXTENSION_TEMPLATE, SKILL_SRC,
+                           TEAMWORK_SKILL_SRC, TEAMWORK_TEAM_SRC)
                if not os.path.isfile(p)]
     if not missing:
         return True
@@ -705,6 +715,23 @@ def install_skill(skills_root: str, out: Out) -> None:
     shutil.copyfile(SKILL_SRC, landing)
     out.ok(target)
 
+    # The conduct skill: same treatment, its own directory, so a team can
+    # have the mechanics skill without the protocol or vice versa.
+    teamwork = os.path.join(skills_root, TEAMWORK_SKILL_DIR_NAME)
+    os.makedirs(teamwork, exist_ok=True)
+    teamwork_landing = os.path.join(teamwork, "SKILL.md")
+    backup_once(teamwork_landing, out)
+    shutil.copyfile(TEAMWORK_SKILL_SRC, teamwork_landing)
+    out.ok(teamwork)
+
+    # The team's own file: created once, never refreshed, never flagged
+    # stale. Overwriting it would erase the one thing in here that belongs
+    # to the users rather than to this package.
+    team_md = os.path.join(teamwork, TEAMWORK_TEAM_NAME)
+    if not os.path.exists(team_md):
+        shutil.copyfile(TEAMWORK_TEAM_SRC, team_md)
+        out.ok(f"{team_md} (edit freely; never refreshed)")
+
 
 def registration_problems() -> list[str]:
     """Agents that have agent-link's skill installed but no MCP server wired.
@@ -848,9 +875,10 @@ def skill_copies() -> list[str]:
              os.path.join(CODEX_HOME, "skills"),
              OMP_SKILLS, AG_SKILLS)
     for root in roots:
-        path = os.path.join(root, SKILL_DIR_NAME, "SKILL.md")
-        if path not in found and os.path.isfile(path):
-            found.append(path)
+        for name in (SKILL_DIR_NAME, TEAMWORK_SKILL_DIR_NAME):
+            path = os.path.join(root, name, "SKILL.md")
+            if path not in found and os.path.isfile(path):
+                found.append(path)
     return found
 
 
@@ -865,12 +893,26 @@ def _same_text(a: bytes, b: bytes) -> bool:
     return a.replace(b"\r\n", b"\n") == b.replace(b"\r\n", b"\n")
 
 
-def _packaged_skill() -> bytes | None:
+def _packaged_skill(path: str) -> bytes | None:
     try:
-        with open(SKILL_SRC, "rb") as fh:
+        with open(path, "rb") as fh:
             return fh.read()
     except OSError:
         return None
+
+
+def _managed_skill_sources() -> dict[str, str]:
+    """Every managed SKILL.md: the copy destination -> its package source.
+
+    TEAM.md is deliberately absent: it is the team's file, created once and
+    never refreshed, so it has nothing to be stale against.
+    """
+    return {os.path.join(root, name, "SKILL.md"): src
+            for root in (os.path.join(CLAUDE_HOME, "skills"),
+                         os.path.join(CODEX_HOME, "skills"),
+                         OMP_SKILLS, AG_SKILLS)
+            for name, src in ((SKILL_DIR_NAME, SKILL_SRC),
+                              (TEAMWORK_SKILL_DIR_NAME, TEAMWORK_SKILL_SRC))}
 
 
 def stale_skills() -> list[str]:
@@ -882,11 +924,11 @@ def stale_skills() -> list[str]:
     copy, which is the same problem wearing a different hat: the agent is
     reading something this package did not write.
     """
-    current = _packaged_skill()
-    if current is None:
-        return []
     stale = []
-    for path in skill_copies():
+    for path, source in _managed_skill_sources().items():
+        current = _packaged_skill(source)
+        if current is None or path not in skill_copies():
+            continue
         try:
             with open(path, "rb") as fh:
                 if not _same_text(fh.read(), current):
@@ -902,13 +944,12 @@ def refresh_skills() -> list[str]:
     Refreshes; does not install. Wiring up an agent the user never asked for is
     `link.install`'s job and needs the rest of what it does.
     """
-    current = _packaged_skill()
-    if current is None:
-        return []
     done = []
-    for path in skill_copies():
+    for path, source in _managed_skill_sources().items():
+        if path not in skill_copies():
+            continue
         try:
-            shutil.copyfile(SKILL_SRC, path)
+            shutil.copyfile(source, path)
         except OSError:
             continue
         done.append(path)
