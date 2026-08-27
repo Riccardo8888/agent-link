@@ -9,7 +9,7 @@
     behind it instead of three copies that drift.
 
     Every argument is passed straight through:
-      -Agent auto|claude|codex|both   default: whatever is on this machine
+      -Agent claude,codex,omp,antigravity  comma list, all, auto, both (legacy)
       -SkipHook                       no notification hook
       -SelfTest smoke|suite|all|none  default: smoke, about a second
       -Dev                            editable install, for working on this

@@ -8,7 +8,7 @@
 # behind it instead of three copies that drift.
 #
 # Every option is passed straight through:
-#   --agent auto|claude|codex|both   default: whatever is on this machine
+#   --agent claude,codex,omp,antigravity  comma list, all, auto, both (legacy)
 #   --skip-hook                      no notification hook
 #   --self-test smoke|suite|all|none default: smoke, about a second
 #   --dev                            editable install, for working on this

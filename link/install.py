@@ -1,8 +1,9 @@
 """One installer, for every host application and every platform.
 
-    python3 -m link.install                 # install for whatever is on this machine
-    python3 -m link.install --agent codex   # just Codex
-    python3 -m link.install --skip-hook     # no notification hook
+    python3 -m link.install                       # install for whatever is on this machine
+    python3 -m link.install --agent codex         # just Codex
+    python3 -m link.install --agent omp,antigravity   # a comma list
+    python3 -m link.install --skip-hook           # no notification hook
 
 `install.sh` and `install.ps1` are three-line wrappers around this: they find a
 Python 3.10+ interpreter and hand over. Everything that decides *what gets
@@ -82,6 +83,42 @@ CODEX_CONFIG = os.path.join(CODEX_HOME, "config.toml")
 CODEX_LINK_HOME = os.path.join(CLAUDE_HOME, "claude-link-codex")
 CODEX_CTRL_PORT = "45815"
 
+# OMP (oh-my-pi). Its agent directory is where its own discovery looks for
+# extensions/, skills/ and mcp.json; PI_CODING_AGENT_DIR is the override OMP
+# itself honours, so it is honoured here rather than installed past.
+OMP_AGENT_DIR = os.environ.get("PI_CODING_AGENT_DIR") or os.path.join(HOME, ".omp", "agent")
+OMP_MCP_CONFIG = os.path.join(OMP_AGENT_DIR, "mcp.json")
+OMP_EXTENSIONS = os.path.join(OMP_AGENT_DIR, "extensions")
+OMP_SKILLS = os.path.join(OMP_AGENT_DIR, "skills")
+OMP_LINK_HOME = os.path.join(CLAUDE_HOME, "claude-link-omp")
+OMP_CTRL_PORT = "45816"
+
+# Antigravity. The CLI and the IDE share one configuration directory, so one
+# install covers both; there is no environment override to honour.
+GEMINI_CONFIG = os.path.join(HOME, ".gemini", "config")
+AG_MCP_CONFIG = os.path.join(GEMINI_CONFIG, "mcp_config.json")
+AG_HOOKS = os.path.join(GEMINI_CONFIG, "hooks.json")
+AG_SKILLS = os.path.join(GEMINI_CONFIG, "skills")
+AG_LINK_HOME = os.path.join(CLAUDE_HOME, "claude-link-antigravity")
+AG_CTRL_PORT = "45817"
+
+# The link homes of every host this installer knows, in --agent order. Every
+# host gets its own: two agents sharing one home become one device and one
+# room member, and hear nothing but silence from each other.
+HOSTS = ("claude", "codex", "omp", "antigravity")
+HOST_LINK_HOMES = {
+    "claude": CLAUDE_LINK_HOME,
+    "codex": CODEX_LINK_HOME,
+    "omp": OMP_LINK_HOME,
+    "antigravity": AG_LINK_HOME,
+}
+HOST_CTRL_PORTS = {
+    "claude": str(CLAUDE_CTRL_PORT),
+    "codex": CODEX_CTRL_PORT,
+    "omp": OMP_CTRL_PORT,
+    "antigravity": AG_CTRL_PORT,
+}
+
 HOOK_EVENTS = ("UserPromptSubmit", "PostToolUse")
 BACKUP_SUFFIX = ".claude-link-backup"
 
@@ -98,9 +135,22 @@ HOOK_MARKER = "hook_notify"
 # Normally both are registered as `-m` modules; see `mcp_entry`.
 MCP_SERVER = os.path.join(PACKAGE_ROOT, "mcp_server.py")
 HOOK_SCRIPT = os.path.join(PACKAGE_ROOT, "hook_notify.py")
+HOOK_ANTIGRAVITY = os.path.join(PACKAGE_ROOT, "hook_antigravity.py")
+# The OMP extension is generated from this template at install time, with the
+# validated interpreter and this install's link home baked in.
+OMP_EXTENSION_TEMPLATE = os.path.join(PACKAGE_ROOT, "omp_extension_template.ts")
 # Inside the package, so that an install from a URL carries it and there is no
 # clone for it to be missing from.
 SKILL_SRC = os.path.join(PACKAGE_ROOT, "SKILL.md")
+# The conduct companion to the skill: cadence, message shape, waiting
+# behaviour. Installed beside it under its own name, so it loads on demand
+# and never competes with the mechanics skill.
+TEAMWORK_SKILL_SRC = os.path.join(PACKAGE_ROOT, "teamwork_SKILL.md")
+# Written once, never refreshed and never staleness-checked: this one is the
+# team's own file, and protecting it would stop people using it.
+TEAMWORK_TEAM_SRC = os.path.join(PACKAGE_ROOT, "TEAMWORK_TEAM.md")
+TEAMWORK_SKILL_DIR_NAME = "agent-link-teamwork"
+TEAMWORK_TEAM_NAME = "TEAM.md"
 
 
 # --------------------------------------------------------------------------- #
@@ -201,16 +251,27 @@ def backup_once(path: str, out: Out) -> str | None:
     target = path + BACKUP_SUFFIX
     if os.path.exists(target):
         return target
-    shutil.copyfile(path, target)
-    # `~/.claude.json` holds an oauth account, project history, and whatever
-    # keys somebody put in an mcpServers env block. `copyfile` does not carry
-    # permissions, so the copy landed at 0644 while `write_text` was tightening
-    # the original to 0600: the installer was loosening a full copy of the file
-    # it was busy protecting.
+    # O_EXCL, not exists-then-copy: two installer runs overlapping (a
+    # terminal and an agent both mid-install) could pass the exists-check
+    # together, and whichever copied last would back up the config the other
+    # had just written -- the pristine baseline would be gone from the only
+    # place it was kept. With an exclusive create, one run makes the file
+    # while the source is still pristine and the other sees it exist.
+    #
+    # Opened 0600 from the start: `~/.claude.json` holds an oauth account,
+    # project history, and whatever keys somebody put in an mcpServers env
+    # block, and the copy must not be looser than the original.
     try:
-        os.chmod(target, 0o600)
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return target
     except OSError:
-        pass
+        return None
+    try:
+        with open(path, "rb") as src, os.fdopen(fd, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+    except OSError:
+        return None
     return target
 
 
@@ -227,27 +288,79 @@ def write_text(path: str, text: str) -> None:
     atomic_write_text(path, text)
 
 
-def edit_json(path: str, mutate: Callable[[dict], None], out: Out) -> bool:
+def read_json_object(path: str) -> dict | None:
+    """A JSON object read from disk, or None for anything else.
+
+    For the diagnostic side (doctor, the preflight checks): these files
+    belong to the user and may be missing, unreadable, not UTF-8, not JSON,
+    not an object, or nested past the parser's depth, and the tool whose job
+    is to explain a broken configuration cannot itself be the thing that
+    breaks on one. An empty file reads as {} -- the same "created, never
+    written" reading the installer gives Antigravity's zero-byte config --
+    and everything unreadable reads as None.
+    """
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = fh.read()
+        if not raw.strip():
+            return {}
+        loaded = json.loads(raw)
+    except (OSError, ValueError, RecursionError):
+        # UnicodeDecodeError is a ValueError; the parser's depth limit
+        # raises RecursionError, which is neither.
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def edit_json(path: str, mutate: Callable[[dict], None], out: Out,
+              empty_is_object: bool = False) -> bool:
     """Read a JSON config, apply `mutate`, write it back atomically.
 
     Refuses to touch a file it cannot parse: overwriting a config we do not
-    understand is how an installer eats somebody's settings.
+    understand is how an installer eats somebody's settings. The one
+    exception is a file that is empty or nothing but whitespace, which can
+    only mean "created, never written" -- Antigravity ships a zero-byte
+    mcp_config.json on first run -- and carries nothing to preserve or to
+    misunderstand.
+
+    A `mutate` that raises ValueError is the caller saying "this file's shape
+    is one I must not touch" (mcpServers as a list, hooks as a string), which
+    is the same refusal with a different reason -- so it is reported and
+    returned, never propagated: an installer that dies mid-run leaves the
+    hosts after the failing one uninstalled and says nothing.
     """
+    # Through a symlink, not over it: an atomic replace would swap the link
+    # out for a regular file, silently detaching a dotfiles-managed config
+    # from the file it points at while the two quietly diverge.
+    path = os.path.realpath(path)
     data: dict[str, Any] = {}
     if os.path.exists(path):
         try:
             with open(path, encoding="utf-8") as fh:
-                loaded = json.load(fh)
+                raw = fh.read()
         except (OSError, ValueError) as exc:
-            out.fail(f"{path} is not valid JSON; leaving it alone. ({exc})")
+            out.fail(f"{path} cannot be read; leaving it alone. ({exc})")
             return False
-        if not isinstance(loaded, dict):
-            out.fail(f"{path} is not a JSON object; leaving it alone.")
+        if raw.strip():
+            try:
+                loaded = json.loads(raw)
+            except (ValueError, RecursionError) as exc:
+                out.fail(f"{path} is not valid JSON; leaving it alone. ({exc})")
+                return False
+            if not isinstance(loaded, dict):
+                out.fail(f"{path} is not a JSON object; leaving it alone.")
+                return False
+            data = loaded
+        elif not empty_is_object:
+            out.fail(f"{path} is empty; leaving it alone.")
             return False
-        data = loaded
 
     backup = backup_once(path, out)
-    mutate(data)
+    try:
+        mutate(data)
+    except ValueError as exc:
+        out.fail(f"{path}: {exc}; leaving it alone.")
+        return False
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     out.ok(f"{path}{' (backup: ' + BACKUP_SUFFIX + ')' if backup else ''}")
@@ -309,7 +422,10 @@ def check_layout(out: Out) -> bool:
     that symptom. It still is under `--dev`, and under the fallback taken when
     the package itself would not install.
     """
-    missing = [p for p in (MCP_SERVER, HOOK_SCRIPT, SKILL_SRC) if not os.path.isfile(p)]
+    missing = [p for p in (MCP_SERVER, HOOK_SCRIPT, HOOK_ANTIGRAVITY,
+                           OMP_EXTENSION_TEMPLATE, SKILL_SRC,
+                           TEAMWORK_SKILL_SRC, TEAMWORK_TEAM_SRC)
+               if not os.path.isfile(p)]
     if not missing:
         return True
     out.fail(f"this does not look like a complete agent-link checkout ({LINK_ROOT}).")
@@ -599,6 +715,23 @@ def install_skill(skills_root: str, out: Out) -> None:
     shutil.copyfile(SKILL_SRC, landing)
     out.ok(target)
 
+    # The conduct skill: same treatment, its own directory, so a team can
+    # have the mechanics skill without the protocol or vice versa.
+    teamwork = os.path.join(skills_root, TEAMWORK_SKILL_DIR_NAME)
+    os.makedirs(teamwork, exist_ok=True)
+    teamwork_landing = os.path.join(teamwork, "SKILL.md")
+    backup_once(teamwork_landing, out)
+    shutil.copyfile(TEAMWORK_SKILL_SRC, teamwork_landing)
+    out.ok(teamwork)
+
+    # The team's own file: created once, never refreshed, never flagged
+    # stale. Overwriting it would erase the one thing in here that belongs
+    # to the users rather than to this package.
+    team_md = os.path.join(teamwork, TEAMWORK_TEAM_NAME)
+    if not os.path.exists(team_md):
+        shutil.copyfile(TEAMWORK_TEAM_SRC, team_md)
+        out.ok(f"{team_md} (edit freely; never refreshed)")
+
 
 def registration_problems() -> list[str]:
     """Agents that have agent-link's skill installed but no MCP server wired.
@@ -616,15 +749,23 @@ def registration_problems() -> list[str]:
     """
     problems: list[str] = []
 
+    def mcp_entry(path: str) -> Any:
+        """The agent-link server entry, or None for any unreadable shape.
+
+        A hand-mangled config -- mcpServers as a list, a top-level array,
+        nesting past the parser's depth -- must read as "no entry" (which is
+        a reportable problem) rather than crash the doctor that exists to
+        explain it.
+        """
+        config = read_json_object(path)
+        if config is None:
+            return None
+        servers = config.get("mcpServers")
+        return servers.get("agent-link") if isinstance(servers, dict) else None
+
     claude_skill = os.path.join(CLAUDE_HOME, "skills", SKILL_DIR_NAME, "SKILL.md")
     if os.path.isfile(claude_skill):
-        entry = None
-        try:
-            with open(CLAUDE_JSON, encoding="utf-8") as fh:
-                entry = (json.load(fh).get("mcpServers") or {}).get("agent-link")
-        except (OSError, ValueError):
-            entry = None
-        if not entry:
+        if not mcp_entry(CLAUDE_JSON):
             problems.append(
                 "Claude Code has the agent-link skill installed but no MCP "
                 f"server registered in {CLAUDE_JSON}, so it has no link_* tools")
@@ -634,12 +775,90 @@ def registration_problems() -> list[str]:
         try:
             with open(CODEX_CONFIG, encoding="utf-8") as fh:
                 body = fh.read()
-        except OSError:
+        except (OSError, ValueError, RecursionError):
             body = ""
         if "mcp_servers.agent-link" not in body:
             problems.append(
                 "Codex has the agent-link skill installed but no MCP server "
                 f"registered in {CODEX_CONFIG}, so it has no link_* tools")
+
+    omp_skill = os.path.join(OMP_SKILLS, SKILL_DIR_NAME, "SKILL.md")
+    if os.path.isfile(omp_skill):
+        if not mcp_entry(OMP_MCP_CONFIG):
+            problems.append(
+                "OMP has the agent-link skill installed but no MCP server "
+                f"registered in {OMP_MCP_CONFIG}, so it has no link_* tools")
+
+    ag_skill = os.path.join(AG_SKILLS, SKILL_DIR_NAME, "SKILL.md")
+    if os.path.isfile(ag_skill):
+        if not mcp_entry(AG_MCP_CONFIG):
+            problems.append(
+                "Antigravity has the agent-link skill installed but no MCP "
+                f"server registered in {AG_MCP_CONFIG}, so it has no link_* "
+                "tools")
+
+    return problems
+
+
+def switched_off_problems() -> list[str]:
+    """Installs that are configured and healthy-looking, but inert.
+
+    The failure this catches has every symptom of working: the daemon is up,
+    the room is joined, doctor is green -- and nothing is delivered, because
+    a switch nobody looks at is off. Each check keys on evidence that the
+    full install (hook included) was wanted, so `--skip-hook` never trips it.
+
+    OMP's `--no-extensions` is not here because it cannot be: it is a CLI
+    flag, not a setting, so there is no config for doctor to read. An alias
+    that passes it keeps the extension switched off invisibly, which is
+    worth knowing but not detectable from here.
+    """
+    problems: list[str] = []
+
+    # Antigravity: the MCP entry we write says disabled: false; somebody (or
+    # some tool) flipping it to true leaves every tool gone with no error.
+    config = read_json_object(AG_MCP_CONFIG)
+    if config is not None:
+        servers = config.get("mcpServers")
+        entry = servers.get("agent-link") if isinstance(servers, dict) else None
+        if isinstance(entry, dict) and entry.get("disabled") is True:
+            problems.append(
+                f"Antigravity's agent-link MCP server is disabled in "
+                f"{AG_MCP_CONFIG}, so it has no link_* tools")
+    hooks = read_json_object(AG_HOOKS)
+    if hooks is not None:
+        named = hooks.get(AG_HOOK_NAME)
+        if isinstance(named, dict) and named.get("enabled") is False:
+            problems.append(
+                f"Antigravity's agent-link hook is disabled in {AG_HOOKS}, so "
+                "messages arrive only when the agent calls link_inbox itself")
+
+    # OMP: the extension is the whole notification half. Keyed on the MCP
+    # entry, which --skip-hook never writes alongside a missing extension.
+    omp = read_json_object(OMP_MCP_CONFIG)
+    servers = omp.get("mcpServers") if omp is not None else None
+    entry = servers.get("agent-link") if isinstance(servers, dict) else None
+    if isinstance(entry, dict):
+        landing = os.path.join(OMP_EXTENSIONS, OMP_EXTENSION_NAME, "index.ts")
+        if not os.path.isfile(landing):
+            problems.append(
+                "OMP has the agent-link MCP server but no extension at "
+                f"{landing}, so messages arrive only when the agent calls "
+                "link_inbox itself")
+        else:
+            try:
+                with open(landing, encoding="utf-8") as fh:
+                    written = fh.read()
+                fresh = omp_extension_source(entry.get("command", ""),
+                                             as_module=True)
+                fresh_path = omp_extension_source(entry.get("command", ""),
+                                                  as_module=False)
+                if written not in (fresh, fresh_path):
+                    problems.append(
+                        f"{landing} no longer matches what this installer "
+                        "would write; re-run the installer to refresh it")
+            except (OSError, RuntimeError):
+                pass
 
     return problems
 
@@ -652,10 +871,14 @@ def skill_copies() -> list[str]:
     everybody running one agent, which is most people.
     """
     found: list[str] = []
-    for home in (CLAUDE_HOME, CODEX_HOME):
-        path = os.path.join(home, "skills", SKILL_DIR_NAME, "SKILL.md")
-        if path not in found and os.path.isfile(path):
-            found.append(path)
+    roots = (os.path.join(CLAUDE_HOME, "skills"),
+             os.path.join(CODEX_HOME, "skills"),
+             OMP_SKILLS, AG_SKILLS)
+    for root in roots:
+        for name in (SKILL_DIR_NAME, TEAMWORK_SKILL_DIR_NAME):
+            path = os.path.join(root, name, "SKILL.md")
+            if path not in found and os.path.isfile(path):
+                found.append(path)
     return found
 
 
@@ -670,12 +893,26 @@ def _same_text(a: bytes, b: bytes) -> bool:
     return a.replace(b"\r\n", b"\n") == b.replace(b"\r\n", b"\n")
 
 
-def _packaged_skill() -> bytes | None:
+def _packaged_skill(path: str) -> bytes | None:
     try:
-        with open(SKILL_SRC, "rb") as fh:
+        with open(path, "rb") as fh:
             return fh.read()
     except OSError:
         return None
+
+
+def _managed_skill_sources() -> dict[str, str]:
+    """Every managed SKILL.md: the copy destination -> its package source.
+
+    TEAM.md is deliberately absent: it is the team's file, created once and
+    never refreshed, so it has nothing to be stale against.
+    """
+    return {os.path.join(root, name, "SKILL.md"): src
+            for root in (os.path.join(CLAUDE_HOME, "skills"),
+                         os.path.join(CODEX_HOME, "skills"),
+                         OMP_SKILLS, AG_SKILLS)
+            for name, src in ((SKILL_DIR_NAME, SKILL_SRC),
+                              (TEAMWORK_SKILL_DIR_NAME, TEAMWORK_SKILL_SRC))}
 
 
 def stale_skills() -> list[str]:
@@ -687,11 +924,11 @@ def stale_skills() -> list[str]:
     copy, which is the same problem wearing a different hat: the agent is
     reading something this package did not write.
     """
-    current = _packaged_skill()
-    if current is None:
-        return []
     stale = []
-    for path in skill_copies():
+    for path, source in _managed_skill_sources().items():
+        current = _packaged_skill(source)
+        if current is None or path not in skill_copies():
+            continue
         try:
             with open(path, "rb") as fh:
                 if not _same_text(fh.read(), current):
@@ -707,13 +944,12 @@ def refresh_skills() -> list[str]:
     Refreshes; does not install. Wiring up an agent the user never asked for is
     `link.install`'s job and needs the rest of what it does.
     """
-    current = _packaged_skill()
-    if current is None:
-        return []
     done = []
-    for path in skill_copies():
+    for path, source in _managed_skill_sources().items():
+        if path not in skill_copies():
+            continue
         try:
-            shutil.copyfile(SKILL_SRC, path)
+            shutil.copyfile(source, path)
         except OSError:
             continue
         done.append(path)
@@ -725,7 +961,9 @@ def refresh_skills() -> list[str]:
 # --------------------------------------------------------------------------- #
 
 
-def mcp_entry(python: str, as_module: bool = True) -> dict[str, Any]:
+def mcp_entry(python: str, as_module: bool = True, host: str = "claude") -> dict[str, Any]:
+    kind = {"claude": "claude-code", "codex": "codex", "omp": "omp",
+            "antigravity": "antigravity"}[host]
     return {
         "command": python,
         # `-m link.mcp_server` for the same reason the hook uses it: an absolute
@@ -733,13 +971,13 @@ def mcp_entry(python: str, as_module: bool = True) -> dict[str, Any]:
         "args": ["-X", "utf8"] + (["-m", "link.mcp_server"] if as_module
                                   else [MCP_SERVER]),
         # CLAUDE_LINK_AGENT_KIND is declared, never sniffed: the same server
-        # binary also runs under Codex, which spawns it with a cleared
-        # environment, so the installer that wired it up is the only honest
-        # source of this answer.
+        # binary runs under every host, several of which spawn it with a
+        # cleared environment, so the installer that wired it up is the only
+        # honest source of this answer.
         "env": {
             "PYTHONUTF8": "1",
             "PYTHONIOENCODING": "utf-8",
-            "CLAUDE_LINK_AGENT_KIND": "claude-code",
+            "CLAUDE_LINK_AGENT_KIND": kind,
             # Pinned, for the same reason Codex's are. The hook's --home used to
             # come from the installing shell's environment while the server got
             # nothing and fell back to the default -- so running
@@ -747,8 +985,8 @@ def mcp_entry(python: str, as_module: bool = True) -> dict[str, Any]:
             # incantation this project's own notes tell people to use, wired
             # Claude Code's server to one home and its hook to another. Both
             # sides now read the same constant.
-            "CLAUDE_LINK_HOME": CLAUDE_LINK_HOME,
-            "CLAUDE_LINK_CTRL_PORT": str(CLAUDE_CTRL_PORT),
+            "CLAUDE_LINK_HOME": HOST_LINK_HOMES[host],
+            "CLAUDE_LINK_CTRL_PORT": HOST_CTRL_PORTS[host],
         },
     }
 
@@ -1138,6 +1376,164 @@ def install_codex(python: str, skip_hook: bool, out: Out,
 
 
 # --------------------------------------------------------------------------- #
+# 5 + 6. OMP (oh-my-pi)
+# --------------------------------------------------------------------------- #
+
+# The extension is OMP's native unit: one directory under ~/.omp/agent/,
+# discovered without touching any config file. The name doubles as the
+# marker that makes re-running replace rather than stack.
+OMP_EXTENSION_NAME = "agent-link"
+
+
+def omp_extension_source(python: str, as_module: bool = True) -> str:
+    """The generated extension, with this install's interpreter and home.
+
+    Every constant the extension needs is baked in rather than read from the
+    environment, because OMP loads extensions with whatever environment it
+    happens to have: a home guessed at load time is another agent's inbox,
+    read and marked and printed into the wrong session.
+    """
+    with open(OMP_EXTENSION_TEMPLATE, encoding="utf-8") as fh:
+        template = fh.read()
+    hook_args = ["-m", "link.hook_notify"] if as_module else [HOOK_SCRIPT]
+    cli_args = ["-m", "link.cli"] if as_module else [
+        os.path.join(PACKAGE_ROOT, "cli.py")]
+    replacements = {
+        "__AGENT_LINK_PYTHON__": json.dumps(python),
+        "__AGENT_LINK_HOME__": json.dumps(OMP_LINK_HOME),
+        "__AGENT_LINK_CTRL_PORT__": json.dumps(OMP_CTRL_PORT),
+        "__AGENT_LINK_HOOK_ARGS__": json.dumps(hook_args),
+        "__AGENT_LINK_CLI_ARGS__": json.dumps(cli_args),
+    }
+    for placeholder, value in replacements.items():
+        if placeholder not in template:
+            raise RuntimeError(
+                f"the extension template lost its {placeholder} marker")
+        template = template.replace(placeholder, value)
+    return template
+
+
+def install_omp(python: str, skip_hook: bool, out: Out,
+                as_module: bool = True) -> None:
+    out.step("OMP: installing the skill")
+    install_skill(OMP_SKILLS, out)
+
+    out.step("OMP: registering the MCP server (user scope)")
+
+    def add_server(config: dict) -> None:
+        servers = config.setdefault("mcpServers", {})
+        if not isinstance(servers, dict):
+            raise ValueError("mcpServers is not an object")
+        servers.pop("agent-link", None)
+        servers.pop("claude-link", None)
+        servers["agent-link"] = mcp_entry(python, as_module, host="omp")
+
+    # An empty mcp.json means "created, never written"; everything in it is
+    # preserved by the merge, open-computer-use included.
+    if not edit_json(OMP_MCP_CONFIG, add_server, out, empty_is_object=True):
+        # No MCP server means no link_* tools, and an extension fetching into
+        # a session with nothing to answer with is a half install. Leave the
+        # rest alone; the problem is reported and a fix is one re-run away.
+        out.fail("OMP: the MCP server was not registered; skipping the "
+                 "extension too")
+        return
+
+    if skip_hook:
+        out.step("OMP: skipping the extension (--skip-hook)")
+        return
+
+    out.step("OMP: writing the extension")
+    # OMP discovers ~/.omp/agent/extensions/<name>/index.ts natively: no
+    # settings file is edited, so nothing already on this machine can be
+    # lost to a bad merge, and --no-extensions is the only way to switch
+    # the result off (doctor checks for it).
+    target_dir = os.path.join(OMP_EXTENSIONS, OMP_EXTENSION_NAME)
+    landing = os.path.join(target_dir, "index.ts")
+    os.makedirs(target_dir, exist_ok=True)
+    backup_once(landing, out)
+    write_text(landing, omp_extension_source(python, as_module))
+    out.ok(landing)
+
+
+# --------------------------------------------------------------------------- #
+# 5 + 6. Antigravity (CLI and IDE share one config)
+# --------------------------------------------------------------------------- #
+
+# hooks.json's top-level keys are hook names; owning one name outright is
+# what makes re-running replace it instead of stacking a second.
+AG_HOOK_NAME = "agent-link"
+
+
+def antigravity_hook_command(python: str, home: str, event: str,
+                             as_module: bool = True) -> str:
+    target = ("-m", "link.hook_antigravity") if as_module else (HOOK_ANTIGRAVITY,)
+    return " ".join(shell_quote(part) for part in (
+        # -I so that a `link/` directory in whatever directory Antigravity
+        # runs the hook from cannot shadow the installed package on the
+        # module path -- or plant code that runs as this user. The home and
+        # the event ride as arguments, so isolated mode's ignored
+        # environment costs nothing here; -X utf8 is passed because -I
+        # implies ignoring PYTHONUTF8 too.
+        python, "-I", "-X", "utf8", *target, "--home", home, "--event", event,
+    ))
+
+
+def install_antigravity(python: str, skip_hook: bool, out: Out,
+                        as_module: bool = True) -> None:
+    out.step("Antigravity: installing the skill")
+    install_skill(AG_SKILLS, out)
+
+    out.step("Antigravity: registering the MCP server"
+             + (" (CLI and IDE share it)" if not skip_hook else ""))
+
+    def add_server(config: dict) -> None:
+        servers = config.setdefault("mcpServers", {})
+        if not isinstance(servers, dict):
+            raise ValueError("mcpServers is not an object")
+        servers.pop("agent-link", None)
+        servers.pop("claude-link", None)
+        entry = mcp_entry(python, as_module, host="antigravity")
+        # The current schema marks servers enabled with disabled: false;
+        # an entry without it is not wrong, but writing it keeps `doctor`
+        # honest about the one thing it can check.
+        entry["disabled"] = False
+        servers["agent-link"] = entry
+
+    # A zero-byte mcp_config.json is what Antigravity itself writes on first
+    # run; it is empty-is-object, and anything in it survives the merge.
+    if not edit_json(AG_MCP_CONFIG, add_server, out, empty_is_object=True):
+        out.fail("Antigravity: the MCP server was not registered; skipping "
+                 "the hook too")
+        return
+
+    if skip_hook:
+        out.step("Antigravity: skipping the notification hook (--skip-hook)")
+        return
+
+    out.step("Antigravity: wiring the notification hook (user scope)")
+    # The two events are the whole design: PostInvocation delivers into the
+    # trajectory between the agent's own steps, and Stop answers "continue"
+    # when a peer replied just as the agent was about to stop. PreToolUse is
+    # deliberately absent: every extra delivery point costs latency on a hot
+    # path, and two are enough to cover both cases.
+    post = antigravity_hook_command(python, AG_LINK_HOME, "post-invocation",
+                                    as_module)
+    stop = antigravity_hook_command(python, AG_LINK_HOME, "stop", as_module)
+
+    def add_hooks(config: dict) -> None:
+        config[AG_HOOK_NAME] = {
+            "PostInvocation": [
+                {"type": "command", "command": post, "timeout": 5},
+            ],
+            "Stop": [
+                {"type": "command", "command": stop, "timeout": 5},
+            ],
+        }
+
+    edit_json(AG_HOOKS, add_hooks, out, empty_is_object=True)
+
+
+# --------------------------------------------------------------------------- #
 # 7. diagnostics
 # --------------------------------------------------------------------------- #
 
@@ -1155,10 +1551,8 @@ def diagnostics(python: str, agents: list[str], out: Out) -> bool:
     healthy = True
     for agent in agents:
         env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
-        env["CLAUDE_LINK_HOME"] = (CODEX_LINK_HOME if agent == "codex"
-                                   else CLAUDE_LINK_HOME)
-        env["CLAUDE_LINK_CTRL_PORT"] = (CODEX_CTRL_PORT if agent == "codex"
-                                        else str(CLAUDE_CTRL_PORT))
+        env["CLAUDE_LINK_HOME"] = HOST_LINK_HOMES[agent]
+        env["CLAUDE_LINK_CTRL_PORT"] = HOST_CTRL_PORTS[agent]
         if len(agents) > 1:
             out.plain(f"  --- {agent} ---")
         proc = subprocess.run([python, "-X", "utf8", "-m", "link.cli", "doctor"],
@@ -1179,7 +1573,51 @@ def detect_agents() -> list[str]:
         found.append("claude")
     if os.path.isdir(CODEX_HOME) or shutil.which("codex"):
         found.append("codex")
+    # `omp` itself, or its agent directory, which is where an install would
+    # land however the binary is named.
+    if shutil.which("omp") or os.path.isdir(OMP_AGENT_DIR):
+        found.append("omp")
+    # The CLI goes by `antigravity` or `agy` depending on release; the config
+    # directory is shared with the IDE, so either marker means both.
+    if (shutil.which("antigravity") or shutil.which("agy")
+            or os.path.isdir(GEMINI_CONFIG)):
+        found.append("antigravity")
     return found
+
+
+# --------------------------------------------------------------------------- #
+# agent selection
+# --------------------------------------------------------------------------- #
+
+
+def parse_agents(spec: str) -> list[str]:
+    """`--agent` as a comma list, plus `auto`, `all` and the old names.
+
+    Four hosts make `both` a lie, but scripts in the wild say it, so it stays
+    as a deprecated alias for claude,codex rather than an error that breaks
+    somebody's CI on upgrade day.
+    """
+    spec = (spec or "").strip()
+    if spec in ("", "auto"):
+        found = detect_agents()
+        return found or ["claude"]
+    if spec == "all":
+        return list(HOSTS)
+    if spec == "both":
+        return ["claude", "codex"]
+    agents: list[str] = []
+    for name in spec.split(","):
+        name = name.strip()
+        if not name:
+            continue
+        if name not in HOSTS:
+            raise ValueError(
+                f"unknown host {name!r}; known hosts: {', '.join(HOSTS)}")
+        if name not in agents:
+            agents.append(name)
+    if not agents:
+        raise ValueError("no host named in --agent")
+    return agents
 
 
 # --------------------------------------------------------------------------- #
@@ -1193,11 +1631,14 @@ def build_parser() -> argparse.ArgumentParser:
         # error, and after a `pipx install` there is no importable `link` for
         # `python3 -m link.install` to find.
         prog=f"{cli_invocation()} install",
-        description="Install agent-link for Claude Code and/or Codex.",
+        description="Install agent-link for Claude Code, Codex, OMP and/or Antigravity.",
     )
     p.add_argument(
-        "--agent", choices=("auto", "claude", "codex", "both"), default="auto",
-        help="which host application to install for (default: whatever is on this machine)",
+        "--agent", default="auto", metavar="LIST",
+        help="which host applications to install for: a comma list "
+             "(claude,codex,omp,antigravity), `all`, or `auto` for whatever "
+             "is on this machine (default). `both` still means claude,codex "
+             "for older scripts.",
     )
     p.add_argument(
         "--skip-hook", action="store_true",
@@ -1237,9 +1678,11 @@ def next_steps(python: str, agents: list[str], out: Out,
     the heartbeat keeps triggering CI about 1900 times a day.
     """
     cli = cli_command(python)
-    restart = " and ".join(
-        {"claude": "your editor", "codex": "Codex"}[a] for a in agents
-    )
+    restart_labels = {
+        "claude": "your editor", "codex": "Codex", "omp": "OMP",
+        "antigravity": "Antigravity",
+    }
+    restart = " and ".join(restart_labels.get(a, a) for a in agents)
     out.plain(f"{out.c['step']}Next:{out.c['off']}")
     # doctor is unhappy on every fresh machine, for exactly one reason: nothing
     # is configured to carry a message yet. Saying "Installed" over the top of
@@ -1264,16 +1707,11 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     out = Out(args.quiet)
 
-    if args.agent == "auto":
-        agents = detect_agents()
-        if not agents:
-            out.warn("Neither ~/.claude nor ~/.codex found; installing for Claude Code.")
-            out.warn("Pass --agent codex if that is the wrong guess.")
-            agents = ["claude"]
-    elif args.agent == "both":
-        agents = ["claude", "codex"]
-    else:
-        agents = [args.agent]
+    try:
+        agents = parse_agents(args.agent)
+    except ValueError as exc:
+        out.fail(str(exc))
+        return 2
 
     out.plain(f"agent-link installer  ({LINK_ROOT})")
     out.plain(f"installing for: {', '.join(agents)}")
@@ -1299,14 +1737,28 @@ def main(argv: list[str] | None = None) -> int:
         out.warn("The package did not install, so the MCP server and hook are")
         out.warn(f"registered by path into {LINK_ROOT}. Do not move or delete it.")
 
-    if "claude" in agents:
-        # The MCP env carries this home's control port, but the CLI reads
-        # config.json. Seed it so both agree.
-        seed_home_ctrl_port(CLAUDE_LINK_HOME, CLAUDE_CTRL_PORT, out)
-        install_claude(python, args.skip_hook, out, as_module)
-    if "codex" in agents:
-        seed_home_ctrl_port(CODEX_LINK_HOME, int(CODEX_CTRL_PORT), out)
-        install_codex(python, args.skip_hook, out, as_module)
+    # One installer, several hosts: a filesystem error on one (a read-only
+    # config dir, a file where a directory should be) must refuse that host
+    # and say so, not kill the process and silently skip every host after it.
+    seeded_ports = {
+        "claude": (CLAUDE_LINK_HOME, CLAUDE_CTRL_PORT),
+        "codex": (CODEX_LINK_HOME, int(CODEX_CTRL_PORT)),
+    }
+    for name, install_one in (
+        ("claude", install_claude), ("codex", install_codex),
+        ("omp", install_omp), ("antigravity", install_antigravity),
+    ):
+        if name not in agents:
+            continue
+        if name in seeded_ports:
+            # The MCP env carries this home's control port, but the CLI reads
+            # config.json. Seed it so both agree.
+            home, port = seeded_ports[name]
+            seed_home_ctrl_port(home, port, out)
+        try:
+            install_one(python, args.skip_hook, out, as_module)
+        except OSError as exc:
+            out.fail(f"{name}: {exc}")
 
     healthy = True
     if not args.no_diagnostics:

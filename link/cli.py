@@ -671,6 +671,9 @@ def cmd_doctor(args) -> int:
     # line describes a daemon and a transport that work perfectly well without
     # anybody being able to use them.
     problems = install.registration_problems()
+    # And whether it is registered but switched off, which looks identical
+    # from the agent's side and is worse to diagnose.
+    problems += install.switched_off_problems()
     for problem in problems:
         print(f"registration: MISSING — {problem}")
     if problems:

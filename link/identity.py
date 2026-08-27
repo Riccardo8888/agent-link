@@ -22,7 +22,7 @@ from .util import read_json, write_json
 # variable in the server's own env table instead, which is the only channel that
 # survives on both hosts.
 AGENT_KIND_ENV = "CLAUDE_LINK_AGENT_KIND"
-VALID_AGENT_KINDS = {"claude-code", "codex", "cli"}
+VALID_AGENT_KINDS = {"claude-code", "codex", "omp", "antigravity", "cli"}
 
 _lock = threading.Lock()
 _cached: "Identity | None" = None

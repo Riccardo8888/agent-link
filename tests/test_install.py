@@ -502,7 +502,9 @@ class TestAnInstalledSkillGoesStale(InstallerCase):
 
         refreshed = self.install.refresh_skills()
 
-        self.assertEqual(refreshed, [self.installed()])
+        # Both managed skills refresh; TEAM.md never appears in this list.
+        self.assertIn(self.installed(), refreshed)
+        self.assertEqual(len(refreshed), 2)
         self.assertEqual(self.install.stale_skills(), [])
         with open(self.installed(), "rb") as fh, open(self.install.SKILL_SRC, "rb") as src:
             self.assertEqual(fh.read(), src.read())
@@ -665,8 +667,9 @@ class TestUpgradingFromTheOldName(InstallerCase):
         self.install.install_skill(
             os.path.join(self.home, ".claude", "skills"), self.out)
 
-        skills = os.listdir(os.path.join(self.home, ".claude", "skills"))
-        self.assertEqual(skills, ["agent-link"], skills)
+        skills = sorted(os.listdir(os.path.join(self.home, ".claude", "skills")))
+        # The mechanics skill, and the conduct skill installed beside it.
+        self.assertEqual(skills, ["agent-link", "agent-link-teamwork"], skills)
 
     def test_the_old_mcp_entry_does_not_survive(self):
         self.stage_an_old_install()

@@ -41,3 +41,4 @@ dist/
 # pip and pipx leave a cache here when the installer is exercised from the
 # repository root, which `git add -A` will otherwise sweep into a commit.
 pip/
+*.events.jsonl
