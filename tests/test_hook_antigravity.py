@@ -111,9 +111,28 @@ class StubDaemon(threading.Thread):
             pass
 
 
+def hook_environment(home: str) -> dict:
+    """A deliberately minimal env -- but not so minimal Windows breaks.
+
+    The point of a short env is isolation: nothing may point the hook at
+    another agent's home. On Windows, though, a Python without SystemRoot
+    cannot initialise its socket and crypto layers, so the hook's control
+    connection fails before any agent-link code runs, and every test that
+    asserts on the fetch silently tests an unreachable daemon instead.
+    SystemRoot carries nothing about agent-link, so keeping it costs the
+    isolation nothing.
+    """
+    environment = {"PATH": os.environ.get("PATH", ""), "HOME": home}
+    if os.name == "nt":
+        for var in ("SystemRoot", "SYSTEMDRIVE", "COMSPEC"):
+            if os.environ.get(var):
+                environment[var] = os.environ[var]
+    return environment
+
+
 def run_hook(home: str, event: str, env: dict | None = None) -> tuple[int, str]:
     """The hook as Antigravity runs it: a command line, a clean-ish env."""
-    environment = {"PATH": os.environ.get("PATH", ""), "HOME": home}
+    environment = hook_environment(home)
     if env:
         environment.update(env)
     proc = subprocess.run(
@@ -213,7 +232,7 @@ class TestEndToEndAgainstTheDaemonProtocol(unittest.TestCase):
         stub = StubDaemon(self.home, messages=[A_MESSAGE])
         stub.start()
         try:
-            environment = {"PATH": os.environ.get("PATH", ""), "HOME": self.home}
+            environment = hook_environment(self.home)
             proc = subprocess.run(
                 [PYTHON, "-X", "utf8", HOOK, "--home", self.home,
                  "--event", "pre-tool-use"],
@@ -314,7 +333,7 @@ class TestPostFetchFailuresAreNeverSilent(unittest.TestCase):
         stub = StubDaemon(self.home, messages=[A_MESSAGE])
         stub.start()
         try:
-            environment = {"PATH": os.environ.get("PATH", ""), "HOME": self.home}
+            environment = hook_environment(self.home)
             for argv in ([PYTHON, "-X", "utf8", HOOK, "--event", "stop"],
                          [PYTHON, "-X", "utf8", HOOK, "--home", "--event", "stop"]):
                 with self.subTest(argv=argv[2:]):
@@ -336,7 +355,7 @@ class TestPostFetchFailuresAreNeverSilent(unittest.TestCase):
         stub = StubDaemon(self.home, messages=[A_MESSAGE], delay=1.2)
         stub.start()
         try:
-            environment = {"PATH": os.environ.get("PATH", ""), "HOME": self.home}
+            environment = hook_environment(self.home)
             proc = subprocess.run(
                 [PYTHON, "-X", "utf8", HOOK, "--home", self.home,
                  "--event", "stop"],

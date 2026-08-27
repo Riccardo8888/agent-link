@@ -450,7 +450,12 @@ class TestNeverCrashOnABrokenConfig(HostInstallerCase):
         with open(path, "w", encoding="utf-8") as fh:
             json.dump({}, fh)
         backup = self.install.backup_once(path, self.out)
-        self.assertEqual(os.stat(backup).st_mode & 0o777, 0o600)
+        # Windows has no POSIX mode bit: a writable file reports 0o666 no
+        # matter what chmod asked for, and privacy there is an ACL property
+        # this test cannot read. The backup existing is the cross-platform
+        # half; the 0o600 assert is the POSIX-only half.
+        if os.name != "nt":
+            self.assertEqual(os.stat(backup).st_mode & 0o777, 0o600)
 
 
 class TestTheTeamworkSkill(HostInstallerCase):
@@ -569,8 +574,17 @@ class TestFourHostsOnOneMachine(HostInstallerCase):
         self.assertIn(self.install.CODEX_LINK_HOME, codex_text)
 
         def home_argument(command: str) -> str:
+            # The command is shell-quoted per platform (shlex single quotes
+            # on POSIX, double quotes on Windows when the path needs them),
+            # and a plain split() keeps the quote characters inside the
+            # token. What is being compared is the home itself, so the
+            # surrounding quotes -- whichever flavor shell_quote chose --
+            # come off first.
             parts = command.split()
-            return parts[parts.index("--home") + 1]
+            arg = parts[parts.index("--home") + 1]
+            if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in "\"'":
+                arg = arg[1:-1]
+            return arg
 
         named = self.read_json(self.install.AG_HOOKS)["agent-link"]
         for event in ("PostInvocation", "Stop"):
