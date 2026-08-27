@@ -221,29 +221,27 @@ class TestOMP(HostInstallerCase):
         self.assertIn('"-m", "link.hook_notify"', source)
 
     def test_the_extension_delivers_through_the_channels_that_reach_the_model(self) -> None:
-        """The contract the empirical probe established: steer messages into
-        the live turn, session_stop continuation with additionalContext, and
-        triggerTurn for the idle wake. If any of these lines drifts, delivery
-        silently stops -- so they are pinned."""
+        """The contract the empirical probes established on OMP 17.3.5 and
+        re-established on 18.0.6 (2026-08-26): session_stop continuation
+        with additionalContext reaches the model on both; every sendMessage
+        path -- steer, plain, customType, triggerTurn -- is silently
+        dropped by 18.x. If any of these lines drifts, delivery silently
+        stops -- so they are pinned."""
         self.install.install_omp(PYTHON, skip_hook=False, out=self.out)
         source = self.read(os.path.join(self.install.OMP_EXTENSIONS,
                                         "agent-link", "index.ts"))
-        self.assertIn('api.on("before_agent_start"', source)
-        self.assertIn('api.on("tool_result"', source)
         self.assertIn('api.on("session_stop"', source)
-        self.assertIn('{ deliverAs: "steer" }', source)
         self.assertIn('{ continue: true, additionalContext: notice }', source)
-        self.assertIn('{ triggerTurn: true }', source)
+        # No sendMessage anywhere: on OMP 18.x each variant is accepted and
+        # then silently dropped, and the fetch that precedes it marks
+        # messages read -- sending is destroy-on-drop, so the one verified
+        # channel (session_stop additionalContext) is the only one wired.
+        self.assertNotIn("api.sendMessage", source)
+        self.assertNotIn('deliverAs: "steer"', source)
         # One implementation of fetching-marks-read: the Python hook, never a
         # second client written in TypeScript.
         self.assertIn('"--home", LINK_HOME', source)
         self.assertNotIn('"op": "inbox"', source)
-        # A steer delivered after the stream ended is appended with no queue
-        # and no turn -- the message would sit where the model never looks.
-        # When the fetch answers and the session is idle, a turn is started
-        # instead.
-        self.assertIn("const late =", source)
-        self.assertIn("triggerTurn: true } : options", source)
         # The child runs isolated (-I) from the extension's own directory,
         # so a `link/` directory in the workspace can neither shadow the
         # package nor plant code; UTF-8 is forced on the command line

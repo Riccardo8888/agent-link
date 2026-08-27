@@ -8,11 +8,15 @@
  * that guessed its home would read another agent's inbox, mark those
  * messages read, and print them into the wrong session.
  *
- * Delivery channels were verified empirically against OMP 17.3.5 before
- * this file was written: a message sent via sendMessage({deliverAs:
- * "steer"}) at before_agent_start is quoted back by the model, and a
- * session_stop handler returning {continue: true, additionalContext} both
- * continues the session and puts the context in front of the model.
+ * Delivery was verified empirically against OMP 17.3.5 before this file
+ * was written, and re-verified against 18.0.6 on 2026-08-26. On 18.x every
+ * sendMessage path -- steer ({deliverAs}), plain, customType, with or
+ * without triggerTurn -- is accepted and then silently dropped: the call
+ * succeeds, the message is never model-visible, and because the fetch
+ * before it marks messages read, sending is destroy-on-drop. The one
+ * channel verified to reach the model on 18.x is a session_stop handler
+ * returning {continue: true, additionalContext}, so that is the only
+ * delivery path this extension uses.
  *
  * There is exactly one implementation of "fetching marks read": the Python
  * hook. This extension never talks to the daemon's inbox itself; it runs
@@ -52,7 +56,6 @@ const WAKE_WINDOW_S = 20;
 // fast failure it waits one slow round before trying again.
 const WAKE_BACKOFF_MS = 30000;
 
-const MESSAGE_TYPE = "agent-link";
 
 function childEnv(): Record<string, string> {
 	const env: Record<string, string> = {};
@@ -139,32 +142,6 @@ function runCli(args: string[], timeoutMs: number): Promise<string> {
 	});
 }
 
-function deliver(api: any, options: { triggerTurn?: boolean; deliverAs?: string }, log: (m: string) => void, isIdle?: () => boolean): void {
-	// Deliberately sequential: fetch first, deliver immediately after, and
-	// nothing in between. The fetch marks messages read, so anything that
-	// loses the delivery afterwards has destroyed the message. The sync
-	// throw is logged; the async ones OMP reports itself (stderr in print
-	// mode, an RPC event to the host) -- neither reaches the model, so
-	// `agent-link history` is the recovery path in every case.
-	void inboxNotice(log).then((notice) => {
-		if (!notice) return;
-		// A steer message lands in the *live* turn; delivered after the
-		// stream has ended, it is appended with no queue and no turn, and
-		// the session can stop without the model ever being prompted. If
-		// the session is idle by the time the fetch answers, start a turn
-		// instead -- a late steer is a lost message, a late turn is just a
-		// late one.
-		const late = options.deliverAs === "steer" && !options.triggerTurn
-			&& isIdle && isIdle();
-		const chosen = late ? { ...options, triggerTurn: true } : options;
-		try {
-			api.sendMessage({ customType: MESSAGE_TYPE, content: notice, display: true }, chosen);
-		} catch (err) {
-			log(`agent-link: delivery failed after fetching (messages are marked read and will need link_history): ${String(err)}`);
-		}
-	});
-}
-
 export default function agentLinkExtension(api: any) {
 	const log = (m: string) => {
 		try {
@@ -172,20 +149,15 @@ export default function agentLinkExtension(api: any) {
 		} catch {}
 	};
 
-	// 1. Mid-task delivery. tool_result fires between the agent's own steps,
-	//    which is what lets two agents coordinate with nobody relaying;
-	//    before_agent_start catches whatever landed while nobody was looking.
-	//    A steer message lands in the live turn.
-	api.on("before_agent_start", (_event: any, ctx: any) => {
-		deliver(api, { deliverAs: "steer" }, log, () => ctx?.isIdle?.());
-	});
-	api.on("tool_result", (_event: any, ctx: any) => {
-		deliver(api, { deliverAs: "steer" }, log, () => ctx?.isIdle?.());
-	});
-
-	// 2. A stopping agent. This is the capability Claude Code lacks: the
-	//    peer replied while this agent was winding down, so it keeps going
-	//    with the message as additional context.
+	// 1. A stopping agent. On OMP 18.x this is the ONLY delivery channel
+	//    verified to reach the model (empirically, omp 18.0.6, 2026-08-26):
+	//    sendMessage -- steer, plain, customType, triggerTurn, alone or
+	//    batched -- is accepted and then silently dropped, which destroys
+	//    the message, because the fetch that precedes it marks it read.
+	//    session_stop {continue, additionalContext} both continues the
+	//    session and puts the context in front of the model, so it is the
+	//    one path used; a mid-task steer waits until the agent tries to
+	//    stop and lands as continuation context.
 	api.on("session_stop", async () => {
 		const notice = await inboxNotice(log);
 		if (!notice) return undefined;
@@ -251,10 +223,13 @@ export default function agentLinkExtension(api: any) {
 			wakeChild = null;
 			if (shuttingDown) return;
 			if (code === 0) {
-				// A message landed. Deliver it and start a turn if idle;
-				// while a turn is still unwinding, OMP schedules the
-				// continuation itself.
-				deliver(api, { triggerTurn: true }, log);
+				// A message landed while the session sits idle. On OMP 18.x
+				// no sendMessage path provably reaches the model, and
+				// fetching here would mark the message read before any
+				// delivery could carry it -- destroy-on-drop. The message
+				// stays unread and is delivered by the session_stop handler
+				// at the next stop.
+				log("agent-link: message arrived while idle; held for the next session_stop");
 			}
 			// Exit 1 is the ordinary window-expired case (the child lived
 			// out its ~20 s window): respawn at once. A non-zero exit after
@@ -273,25 +248,7 @@ export default function agentLinkExtension(api: any) {
 		stopWake();
 	});
 
-	// 4. A peer's message rendered distinctly from the agent's own output.
-	//    Best effort: the default rendering already shows the [agent-link]
-	//    header and fence, so a missing tint is cosmetic, not a failure.
-	try {
-		api.registerMessageRenderer(MESSAGE_TYPE, (message: any) => {
-			try {
-				if (typeof require !== "function") return undefined;
-				// eslint-disable-next-line @typescript-eslint/no-var-requires
-				const ink = require("ink");
-				if (ink && ink.Text) {
-					const content = typeof message?.content === "string" ? message.content : "";
-					return ink.Text({ color: "cyan", dim: false }, content);
-				}
-			} catch {}
-			return undefined;
-		});
-	} catch {}
-
-	// 5. /link <status|inbox|history|send ...> for the human, costing no
+	// 4. /link <status|inbox|history|send ...> for the human, costing no
 	//    model tokens.
 	try {
 		api.registerCommand("link", {
